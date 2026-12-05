@@ -1,0 +1,138 @@
+[workspace]
+resolver = "3"
+members = ["crates/warpscript", "crates/influxftl", "xtask"]
+default-members = ["crates/warpscript", "crates/influxftl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/ferris/influxftl"
+authors = ["The influxftl Authors"]
+description = "WarpLib / WarpScript for InfluxDB 3 — a Rust port of the Warp 10 analytics engine"
+
+[workspace.dependencies]
+warpscript = { path = "crates/warpscript", version = "0.1.0" }
+indexmap = "2"
+# Typed error enums of the libraries (`warpscript`, `xtask`) and context-carrying errors of the
+# binaries (`influxftl`).
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+getrandom = "0.4"
+# Java-style regular expressions (lookaround, backreferences) for MATCH / MATCHER / REPLACE.
+fancy-regex = "0.20"
+# Guava `BaseEncoding.base64()` / `base64Url()` equivalents (`->B64`, `B64->`…). The default
+# `simd-unsafe` feature is left out: the pure Rust code path is plenty fast for script data.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+# PNG, JPEG, GIF and BMP codecs of `Pencode` and `Pdecode`. `png` writes the text chunks
+# (`tEXt`, `zTXt`, `iTXt`) of `Pencode`'s options, which the `image` crate does not expose.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+png = "0.18"
+# Message digests of the `DIGEST` family (BouncyCastle `*Digest` classes in Warp 10) and HMAC.
+digest = "0.11"
+md2 = "0.11"
+md4 = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+ripemd = "0.2"
+tiger = "0.3"
+whirlpool = "0.11"
+gost94 = "0.11"
+# Keccak-f[1600] permutation: the SHA-3 / Keccak sponges are built on it (Keccak-128 and
+# Keccak-288 have no ready-made implementation).
+keccak = "0.2"
+# AES block cipher for the RFC 3394 key wrap of `AESWRAP` / `AESUNWRAP`, and the AES of the
+# secret keys and the symmetric messages of OpenPGP.
+aes = "0.9"
+# The other block ciphers of OpenPGP's symmetric algorithms, on the same `cipher` 0.5 traits as
+# `aes`: IDEA, Triple DES, CAST5, Blowfish, DES, Twofish and Camellia.
+blowfish = "0.10"
+camellia = "0.2"
+cast5 = "0.12"
+des = "0.9"
+idea = "0.6"
+twofish = "0.8"
+# `GZIP` / `UNGZIP` / `DEFLATE` / `INFLATE` (pure Rust `miniz_oxide` backend).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# The bzip2 decompression of the compressed messages of OpenPGP, in pure Rust (MIT or Apache-2.0):
+# the C `bzip2` of `libbz2-rs-sys` is under a license the project does not allow.
+bzip2-rs = "0.1.2"
+# The raw deflate of the wrappers (`GZIPOutputStream` of a `Vec`, which cannot fail).
+miniz_oxide = { version = "0.9", default-features = false }
+# Calendar computations and the IANA time zone database (Joda-Time in Warp 10) for
+# `ISO8601`, `TSELEMENTS`, `ADDDAYS`…
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+# Arbitrary precision integers under the Java `BigDecimal` / `BigInteger` port (`->BD`, the
+# `BD*` functions, `BIGDECIMAL` arithmetic).
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
+num-integer = { version = "0.1", default-features = false, features = ["std"] }
+num-traits = { version = "0.2", default-features = false, features = ["std"] }
+# Elliptic curves of `ECGEN`, `ECSIGN`, `ECRECOVER`… (the named curves of BouncyCastle in Warp 10):
+# the field and point arithmetic only, the ECDSA of the runtime is built on it.
+elliptic-curve = { version = "0.14", default-features = false, features = ["arithmetic", "sec1"] }
+k256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p521 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+# RSA of `RSAGEN`, `RSAENCRYPT`, `RSASIGN`… : the modular exponentiation of the keys (constant time
+# in the exponent, which is the secret) and the primality test of the generation of a key. The
+# padding schemes around them are what BouncyCastle does and are built in the crate.
+crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
+crypto-primes = { version = "0.7", default-features = false, features = ["alloc"] }
+geo = { version = "0.33", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+# `cast_*` lints are too noisy for a numeric port that mirrors Java semantics.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+# Product names (WarpScript, WarpLib, InfluxDB) appear in every doc comment.
+doc_markdown = "allow"
+# Every stack function has the `fn(&mut Stack) -> Result<()>` signature, even when it cannot fail.
+unnecessary_wraps = "allow"
+format_push_string = "allow"
+single_match_else = "allow"
+struct_excessive_bools = "allow"
+
+# The big integers of the RSA keys are far too slow to test unoptimised.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+# rstar 0.12.2 with heapless 0.9 (vendor/rstar/VENDORED.md). geo 0.33.1, the newest release,
+# requires rstar ^0.12, which requires heapless ^0.8, so no registry version can take the fix.
+[patch.crates-io]
+rstar = { path = "vendor/rstar" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

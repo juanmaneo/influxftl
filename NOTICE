@@ -1,0 +1,303 @@
+influxftl — WarpLib / WarpScript for InfluxDB 3
+Copyright 2026 The influxftl Authors
+
+This product is licensed under the Apache License, Version 2.0 (see the
+LICENSE file). It includes software developed by The influxftl Authors and
+software derived from the works listed below. Every source file carries a
+header naming the work(s) it derives from; files derived from third-party
+works are modified versions of those works (ports from Java to Rust).
+
+========================================================================
+Warp 10 — Apache License, Version 2.0
+========================================================================
+
+This product is a port to Rust of WarpLib, the WarpScript function library
+of the Warp 10 platform, derived from the Warp 10 sources at revision
+b5764364679f6ccc40a23632e352d134fab1c2eb
+(https://github.com/senx/warp10-platform; source headers: Copyright
+2018-2026 SenX S.A.S.). The attribution notices of the Warp 10 NOTICE file
+that pertain to this product are reproduced below:
+
+   Warp 10 Platform
+
+   Copyright 2013-2020  SenX S.A.S.
+
+   This product includes software developed at SenX
+
+(The Warp 10 NOTICE also credits the Fast Dynamic Time Warping
+implementation by Stan Salvador, MIT License,
+https://code.google.com/p/fastdtw/, used by the DTW functions. Those
+functions are not ported yet; the attribution must be restored here when
+they are.)
+
+Function names, semantics, documentation, error messages and algorithms
+were derived from the Warp 10 sources. Warp 10, WarpScript, WarpLib,
+WarpFleet, Geo Time Series and SenX are trademarks of SenX S.A.S.; they are
+used here only to describe compatibility with the Warp 10 platform.
+
+The GeoXP point conversions (HHCode geo-indexing scheme, module
+`crates/warpscript/src/geoxp.rs`) are derived from GeoXP Lib
+(https://github.com/senx/geoxplib), Copyright 1999-2019 Mathias Herberts,
+Copyright 2019-2020 iroise.net S.A.S., Copyright 2020- SenX S.A.S.,
+licensed under the Apache License, Version 2.0.
+
+========================================================================
+InfluxDB 3 Core — MIT License or Apache License, Version 2.0
+========================================================================
+
+This product is designed to run on top of InfluxDB 3 Core
+(https://github.com/influxdata/influxdb), Copyright (c) 2020 InfluxData,
+dual licensed under the MIT License and the Apache License, Version 2.0,
+at the user's choosing. InfluxDB 3 Core is a runtime dependency: no
+InfluxDB source code is included in this product. Should InfluxDB code be
+vendored later, it is taken under the Apache License, Version 2.0 and its
+copyright notice retained.
+
+InfluxDB is a trademark of InfluxData, Inc.; the name "influxftl" and this
+product are not endorsed by or affiliated with InfluxData, Inc.
+
+========================================================================
+mustache.java — Apache License, Version 2.0
+========================================================================
+
+The TEMPLATE function (crates/warpscript/src/functions/template.rs) is a
+port of the template compiler and renderer of mustache.java 0.9.6
+(https://github.com/spullara/mustache.java):
+
+   Copyright 2010 RightTime, Inc.
+
+========================================================================
+Apache Commons Math — Apache License, Version 2.0
+========================================================================
+
+Numerical routines (crates/warpscript/src/cmath.rs, interpolation.rs and
+curvefit.rs) are ports of Apache Commons Math 3.6.1. From its NOTICE file:
+
+   Apache Commons Math
+   Copyright 2001-2016 The Apache Software Foundation
+
+   This product includes software developed at
+   The Apache Software Foundation (http://www.apache.org/).
+
+========================================================================
+Bouncy Castle — MIT-style license
+========================================================================
+
+The Argon2 engine (crates/warpscript/src/argon2.rs) is a port of the
+Argon2BytesGenerator of the Bouncy Castle Crypto package for Java
+(https://www.bouncycastle.org), used under the following license:
+
+   Copyright (c) 2000-2023 The Legion of the Bouncy Castle Inc.
+   (https://www.bouncycastle.org)
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+========================================================================
+Bouncy Castle OpenPGP — MIT-style license
+========================================================================
+
+The OpenPGP key rings (crates/warpscript/src/openpgp/: packets, keys,
+signatures, rings and ASCII armor, used by PGPRING, PGPINFO, PGPPUBLIC and
+PGPPRIVATE) are ports of the OpenPGP classes of the Bouncy Castle Crypto
+package for Java (PGPPublicKeyRing, PGPSecretKeyRing, PGPPublicKey,
+BCPGInputStream, ArmoredOutputStream), used under the following license:
+
+   Copyright (c) 2000-2024 The Legion of the Bouncy Castle Inc.
+   (https://www.bouncycastle.org)
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+========================================================================
+Pyrolite — MIT License
+========================================================================
+
+The pickle serializer and deserializer of ->PICKLE and PICKLE->
+(crates/warpscript/src/pickle.rs, unpickle.rs and javamap.rs) are ports of
+the Pickler and Unpickler of Pyrolite 4.30 (net.razorvine.pickle,
+https://github.com/irmen/pickle), which Warp 10 uses, under the following
+license:
+
+   Copyright (c) by Irmen de Jong
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+========================================================================
+fdlibm — Sun Microsystems permissive notice
+========================================================================
+
+The IEEE remainder of crates/warpscript/src/jmath.rs follows the algorithm
+of e_remainder.c from fdlibm (https://www.netlib.org/fdlibm/):
+
+   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+   Developed at SunSoft, a Sun Microsystems, Inc. business.
+   Permission to use, copy, modify, and distribute this
+   software is freely granted, provided that this notice
+   is preserved.
+
+========================================================================
+Noto Sans, Noto Serif, Noto Sans Mono — SIL Open Font License 1.1
+========================================================================
+
+The advance widths of the typography functions
+(crates/warpscript/src/processing/font_advances.rs) are the horizontal metrics of the Regular
+faces of Noto Sans 2.015, Noto Serif 2.015 and Noto Sans Mono 2.014, kept as data. No glyph
+outline of these fonts is copied; the glyphs of the typography functions are drawn with bitmaps
+written for this product.
+
+   Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+The license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+
+========================================================================
+Behavioural compatibility with other libraries
+========================================================================
+
+To reproduce the results of Warp 10, this product re-implements, from their
+public specifications and by black-box comparison, the observable behaviour
+of components it does not include and whose code it does not reuse: the
+Java class library (java.lang.Math, java.util.Random, java.util.Formatter,
+java.util.BitSet, Double.toString…; OpenJDK is GPLv2 with the Classpath
+exception and no OpenJDK code is used), Joda-Time (Apache-2.0, "This
+product includes software developed by Joda.org (https://www.joda.org/)"),
+the Jackson JSON processor (Apache-2.0, originally written by Tatu
+Saloranta) and Google Guava (Apache-2.0).

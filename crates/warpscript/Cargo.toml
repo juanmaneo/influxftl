@@ -1,0 +1,62 @@
+[package]
+name = "warpscript"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "WarpScript language runtime and WarpLib function library — a Rust port of the Warp 10 analytics engine"
+keywords = ["warpscript", "warp10", "timeseries", "influxdb"]
+categories = ["science", "parser-implementations"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aes = { workspace = true }
+base64 = { workspace = true }
+blowfish = { workspace = true }
+bzip2-rs = { workspace = true }
+camellia = { workspace = true }
+cast5 = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+crypto-bigint = { workspace = true }
+crypto-primes = { workspace = true }
+des = { workspace = true }
+geo = { workspace = true }
+image = { workspace = true }
+digest = { workspace = true }
+elliptic-curve = { workspace = true }
+fancy-regex = { workspace = true }
+flate2 = { workspace = true }
+miniz_oxide = { workspace = true }
+getrandom = { workspace = true }
+gost94 = { workspace = true }
+idea = { workspace = true }
+indexmap = { workspace = true }
+k256 = { workspace = true }
+keccak = { workspace = true }
+md-5 = { workspace = true }
+md2 = { workspace = true }
+md4 = { workspace = true }
+num-bigint = { workspace = true }
+num-integer = { workspace = true }
+num-traits = { workspace = true }
+png = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
+p521 = { workspace = true }
+ripemd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+tiger = { workspace = true }
+thiserror = { workspace = true }
+twofish = { workspace = true }
+whirlpool = { workspace = true }
+
+[lints]
+workspace = true
