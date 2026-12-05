@@ -6,7 +6,10 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use super::{ArcMode, arc, at, bezier, ellipse, line, place, point, quad, rect, spline, triangle};
+use super::{
+    ArcMode, arc, at, bezier, corner_points, ellipse, line, place, point, quad, rect, spline,
+    triangle,
+};
 use crate::error::Error;
 use crate::processing::Mode;
 use crate::processing::draw::Outline;
@@ -89,6 +92,16 @@ fn rounded_radii_are_clamped_to_half_the_shorter_side() {
             .flatten()
             .all(|coordinate| (0.0..=8.0).contains(coordinate)),
         "clamped corners stay within the rectangle"
+    );
+}
+
+#[test]
+fn a_rounded_corner_refuses_overflow_in_its_second_control_point() {
+    let err = corner_points([MAX, 0.0], [0.0, 0.0], [-MAX, 0.0], 1.0)
+        .expect_err("the end control point overflows");
+    assert!(
+        matches!(err, Error::NotFinite(_)),
+        "unexpected error: {err}"
     );
 }
 

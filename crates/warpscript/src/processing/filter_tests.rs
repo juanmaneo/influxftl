@@ -4,7 +4,7 @@
 //! the ones `Pfilter` takes. Blur values are checked against Warp 10; erosion and dilation values
 //! are worked out by hand from the rules the doc comments of `filter.rs` give.
 
-use super::{Kind, apply};
+use super::{Kind, apply, weighted_mean};
 use crate::error::Error;
 use crate::processing::image::{Image, argb};
 
@@ -304,6 +304,13 @@ fn dilate_takes_the_neighbours_above_and_below_but_not_the_diagonal_ones() {
             grey(50),
         ]
     );
+}
+
+#[test]
+fn a_channel_outside_a_byte_is_an_out_of_range_index() {
+    let err = weighted_mean(std::iter::once((1, [256, 0, 0, 0])))
+        .expect_err("a channel above 255 indexes past the table");
+    assert_eq!(err.to_string(), "Index 256 out of bounds for length 256");
 }
 
 #[test]

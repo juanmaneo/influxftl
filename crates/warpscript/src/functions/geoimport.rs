@@ -656,3 +656,34 @@ fn togeojson(stack: &mut Stack) -> Result<()> {
         },
     )
 }
+
+#[cfg(test)]
+mod geometry_conversion_tests {
+    use super::to_geo_geometry;
+    use crate::jts::geometry::{Coord, Geometry, Ring};
+
+    #[test]
+    fn empty_and_optional_geometries_convert_to_nan_points_or_empty_lines() {
+        let empty_point = to_geo_geometry(&Geometry::Point(None));
+        assert!(matches!(
+            empty_point,
+            geo::Geometry::Point(point) if point.0.x.is_nan() && point.0.y.is_nan()
+        ));
+
+        let empty_ring = to_geo_geometry(&Geometry::LinearRing(Ring::closed(Vec::new())));
+        assert!(matches!(empty_ring, geo::Geometry::LineString(line) if line.0.is_empty()));
+
+        let empty_member = to_geo_geometry(&Geometry::MultiPoint(vec![None]));
+        assert!(matches!(
+            empty_member,
+            geo::Geometry::MultiPoint(points)
+                if points.0.len() == 1 && points.0[0].0.x.is_nan() && points.0[0].0.y.is_nan()
+        ));
+
+        let coordinate = Coord::new(1.0, 2.0, None).expect("finite coordinate");
+        assert!(matches!(
+            to_geo_geometry(&Geometry::Point(Some(coordinate))),
+            geo::Geometry::Point(point) if point.0.x == 1.0 && point.0.y == 2.0
+        ));
+    }
+}

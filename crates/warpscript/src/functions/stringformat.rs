@@ -585,7 +585,20 @@ pub(crate) fn java_hashset_items(items: &indexmap::IndexSet<Value>) -> Vec<Value
 
 /// The comparable-class ordering used by Java's `HashMap.TreeNode` when hashes tie.
 fn java_value_order(left: &Value, right: &Value) -> Option<Ordering> {
-    let class = |value: &Value| match value {
+    match (left, right) {
+        (Value::Null, Value::Null) => Some(Ordering::Equal),
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::Long(a), Value::Long(b)) => Some(a.cmp(b)),
+        (Value::Double(a), Value::Double(b)) => Some(java_double_cmp(*a, *b)),
+        (Value::BigDecimal(a), Value::BigDecimal(b)) => Some(a.compare(b)),
+        (Value::String(a), Value::String(b)) => Some(a.encode_utf16().cmp(b.encode_utf16())),
+        _ => Some(java_class(left)?.cmp(java_class(right)?)),
+    }
+}
+
+/// The Java class name whose ordering decides between values of different classes.
+fn java_class(value: &Value) -> Option<&'static str> {
+    match value {
         Value::Null => Some(""),
         Value::Boolean(_) => Some("java.lang.Boolean"),
         Value::Long(_) => Some("java.lang.Long"),
@@ -593,21 +606,6 @@ fn java_value_order(left: &Value, right: &Value) -> Option<Ordering> {
         Value::BigDecimal(_) => Some("java.math.BigDecimal"),
         Value::String(_) => Some("java.lang.String"),
         _ => None,
-    };
-    let (Some(left_class), Some(right_class)) = (class(left), class(right)) else {
-        return None;
-    };
-    match left_class.cmp(right_class) {
-        Ordering::Equal => match (left, right) {
-            (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
-            (Value::Long(a), Value::Long(b)) => Some(a.cmp(b)),
-            (Value::Double(a), Value::Double(b)) => Some(java_double_cmp(*a, *b)),
-            (Value::BigDecimal(a), Value::BigDecimal(b)) => Some(a.compare(b)),
-            (Value::String(a), Value::String(b)) => Some(a.encode_utf16().cmp(b.encode_utf16())),
-            (Value::Null, Value::Null) => Some(Ordering::Equal),
-            _ => None,
-        },
-        ordering => Some(ordering),
     }
 }
 
@@ -1104,4 +1102,112 @@ fn stringformat(stack: &mut Stack) -> Result<()> {
         .map_err(|err| fail_with_cause(NAME, "expects a valid format.", err))?;
     stack.push(Value::from(formatted));
     Ok(())
+}
+
+#[cfg(test)]
+mod java_hash_order_tests {
+    use std::cell::RefCell;
+    use std::cmp::Ordering;
+    use std::rc::Rc;
+
+    use indexmap::IndexMap;
+
+    use super::{hash_code, hashset_hash_code, java_double_cmp, java_value_order};
+    use crate::bigdecimal::BigDecimal;
+    use crate::value::Value;
+
+    fn decimal(value: i64) -> Value {
+        Value::BigDecimal(Rc::new(BigDecimal::from_i64(value)))
+    }
+
+    fn map(entries: &[(&str, Value)]) -> Value {
+        let entries: IndexMap<Value, Value> = entries
+            .iter()
+            .map(|(key, value)| (Value::from(*key), value.clone()))
+            .collect();
+        Value::Map(Rc::new(RefCell::new(entries)))
+    }
+
+    #[test]
+    fn comparable_classes_and_values_follow_java_class_then_value_order() {
+        let classes = [
+            Value::Null,
+            Value::Boolean(false),
+            Value::Double(0.0),
+            Value::Long(0),
+            Value::from(""),
+            decimal(0),
+        ];
+        for pair in classes.windows(2) {
+            assert_eq!(java_value_order(&pair[0], &pair[1]), Some(Ordering::Less));
+        }
+        assert_eq!(
+            java_value_order(&Value::Boolean(false), &Value::Boolean(true)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            java_value_order(&Value::Long(1), &Value::Long(2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            java_value_order(&Value::Double(1.0), &Value::Double(2.0)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            java_value_order(&decimal(1), &decimal(2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            java_value_order(&Value::from("a"), &Value::from("b")),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            java_value_order(&Value::Null, &Value::Null),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(java_value_order(&Value::Mark, &Value::Null), None);
+        assert_eq!(java_value_order(&Value::Null, &Value::Mark), None);
+    }
+
+    #[test]
+    fn java_double_order_distinguishes_signed_zero_and_canonicalizes_nan() {
+        assert_eq!(java_double_cmp(-0.0, 0.0), Ordering::Less);
+        assert_eq!(java_double_cmp(0.0, -0.0), Ordering::Greater);
+        assert_eq!(java_double_cmp(f64::NAN, f64::INFINITY), Ordering::Greater);
+        assert_eq!(java_double_cmp(f64::NAN, f64::NAN), Ordering::Equal);
+    }
+
+    #[test]
+    fn complex_map_hashes_match_the_original_complex_value() {
+        let complex = map(&[
+            ("real", Value::Double(3.0)),
+            ("imaginary", Value::Double(-4.0)),
+        ]);
+        assert_eq!(
+            hashset_hash_code(&complex),
+            hash_code(&Value::Double(3.0)) ^ hash_code(&Value::Double(-4.0))
+        );
+        assert_eq!(
+            hashset_hash_code(&map(&[
+                ("real", Value::Long(3)),
+                ("imaginary", Value::Double(-4.0)),
+            ])),
+            hash_code(&map(&[
+                ("real", Value::Long(3)),
+                ("imaginary", Value::Double(-4.0)),
+            ]))
+        );
+        let incomplete = map(&[("real", Value::Double(3.0))]);
+        assert_eq!(hashset_hash_code(&incomplete), hash_code(&incomplete));
+        assert_eq!(
+            hashset_hash_code(&map(&[
+                ("real", Value::Double(3.0)),
+                ("imaginary", Value::Long(-4)),
+            ])),
+            hash_code(&map(&[
+                ("real", Value::Double(3.0)),
+                ("imaginary", Value::Long(-4)),
+            ]))
+        );
+    }
 }

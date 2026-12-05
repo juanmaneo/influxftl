@@ -297,7 +297,7 @@ impl ProcessPool {
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
-                if sender.send(line.map(Some)).is_err() {
+                if !forward_line(&sender, line) {
                     return;
                 }
             }
@@ -380,6 +380,13 @@ impl ProcessPool {
 enum CallFailure {
     Io(io::Error),
     Script(Error),
+}
+
+fn forward_line(
+    sender: &mpsc::Sender<io::Result<Option<String>>>,
+    line: io::Result<String>,
+) -> bool {
+    sender.send(line.map(Some)).is_ok()
 }
 
 fn url_encode(input: &str) -> String {

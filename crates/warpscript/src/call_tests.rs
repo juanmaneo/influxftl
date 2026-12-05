@@ -130,6 +130,107 @@ fn process_is_reused_and_stale_output_is_drained() -> io::Result<()> {
 }
 
 #[test]
+fn a_cached_process_that_exits_is_replaced_on_the_next_call() -> io::Result<()> {
+    let dir = TestDir::new()?;
+    dir.script(
+        "short-lived.sh",
+        "echo 1\nIFS= read -r line\necho \"reply:$line\"\nsleep 0.05",
+    )?;
+    let settings = config(&dir);
+    assert_eq!(
+        apply_call("short-lived.sh", "first", &settings, 1_000).expect("first reply"),
+        Some("reply:first".to_owned())
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        apply_call("short-lived.sh", "second", &settings, 1_000).expect("replacement reply"),
+        Some("reply:second".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dropped_receiver_stops_forwarding_subprocess_output() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    drop(receiver);
+    assert!(!super::forward_line(&sender, Ok("output".to_owned())));
+}
+
+#[test]
+fn a_busy_pool_times_out_after_the_wait() -> io::Result<()> {
+    let dir = TestDir::new()?;
+    dir.script("busy.sh", "echo 1\nIFS= read -r line")?;
+    let pool = super::ProcessPool::new(dir.path.join("busy.sh"), 1);
+    let held = pool.acquire(1_000)?;
+    let err = pool
+        .acquire(10)
+        .err()
+        .expect("the only process is still loaned");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    pool.release(held);
+    Ok(())
+}
+
+#[test]
+fn a_wait_timeout_returns_timed_out_when_deadline_not_yet_passed() -> io::Result<()> {
+    let dir = TestDir::new()?;
+    dir.script("busy.sh", "echo 1\nIFS= read -r line")?;
+    let pool = super::ProcessPool::new(dir.path.join("busy.sh"), 1);
+    let held = pool.acquire(1_000)?;
+    // Give the first process a moment to be fully acquired.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    // Deadline is 50ms away; wait_timeout will be called with ~50ms and should time out.
+    let err = pool
+        .acquire(50)
+        .err()
+        .expect("wait_timeout should time out");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    pool.release(held);
+    Ok(())
+}
+
+#[test]
+fn a_reader_whose_receiver_is_gone_stops_at_the_next_line() -> io::Result<()> {
+    let dir = TestDir::new()?;
+    dir.script("late.sh", "echo 1\nsleep 0.2\necho late")?;
+    let pool = super::ProcessPool::new(dir.path.join("late.sh"), 1);
+    let mut state = pool.state.lock().expect("pool state");
+    let process = pool.spawn(&mut state)?;
+    drop(state);
+    let super::Subprocess {
+        mut child, lines, ..
+    } = process;
+    drop(lines);
+    child.wait()?;
+    Ok(())
+}
+
+#[test]
+fn url_decode_converts_form_plus_to_space() {
+    assert_eq!(super::url_decode("a+b").expect("decode"), "a b");
+}
+
+#[test]
+fn release_drops_a_process_when_pool_state_is_poisoned() -> io::Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let dir = TestDir::new()?;
+    dir.script("waiting.sh", "echo 1\nIFS= read -r line")?;
+    let pool = super::ProcessPool::new(dir.path.join("waiting.sh"), 1);
+    let mut state = pool.state.lock().expect("pool state");
+    let process = pool.spawn(&mut state)?;
+    drop(state);
+
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _state = pool.state.lock().expect("pool state");
+        panic!("poison the local test pool");
+    }));
+    assert!(panic.is_err());
+    pool.release(process);
+    Ok(())
+}
+
+#[test]
 fn missing_bad_capacity_and_eof_are_reported() -> io::Result<()> {
     let dir = TestDir::new()?;
     dir.script("empty.sh", "exit 0")?;

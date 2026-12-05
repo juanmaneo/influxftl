@@ -1361,11 +1361,7 @@ fn translate(source: &str) -> fancy_regex::Result<String> {
             index += 1;
         } else if flags.comments && byte == b'#' {
             let comment_start = index;
-            while index < source.len() {
-                let character = source.get(index..).and_then(|rest| rest.chars().next());
-                let Some(character) = character else {
-                    break;
-                };
+            for character in source[index..].chars() {
                 index += character.len_utf8();
                 if character == '\n' {
                     break;
@@ -2155,4 +2151,34 @@ fn rlpto(stack: &mut Stack) -> Result<()> {
     })?;
     stack.push(value);
     Ok(())
+}
+
+#[cfg(test)]
+mod regex_translation_tests {
+    use super::{FoldedClass, fold_negated_class, translate_class};
+
+    #[test]
+    fn negated_predefined_classes_keep_following_hyphens_literal() {
+        assert!(matches!(
+            fold_negated_class(r"\d-a", false, 128),
+            Some(FoldedClass::Unchanged)
+        ));
+        assert!(matches!(
+            fold_negated_class(r"[a-c]\d-a", false, 128),
+            Some(FoldedClass::Translated(_))
+        ));
+    }
+
+    #[test]
+    fn a_negated_class_with_an_escape_that_is_not_predefined_is_translated() {
+        assert!(matches!(
+            fold_negated_class(r"[a]\n", false, 128),
+            Some(FoldedClass::Translated(_))
+        ));
+    }
+
+    #[test]
+    fn an_intersection_with_two_empty_operands_is_not_translated() {
+        assert_eq!(translate_class("[&&]", false, 128), None);
+    }
 }
