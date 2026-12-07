@@ -5,12 +5,12 @@
 //! `fill`, `stroke` and `stroke-width` from presentation attributes or inline `style` declarations,
 //! inherited from the groups around it, with SVG's defaults: a black fill and no stroke.
 //!
-//! What is not read is not drawn: other elements, transforms and gradients are ignored (see
-//! `DIVERGENCES.md`).
+//! SVG affine transforms are applied through groups; gradients are ignored (see `DIVERGENCES.md`).
 
 use super::curve::bezier_steps;
 use super::draw::Outline;
 use super::finite;
+use super::geometry::Transform;
 use super::path::Subpath;
 use super::primitive;
 use super::recording::two_thirds_toward;
@@ -85,12 +85,21 @@ pub fn parse(text: &str) -> Result<Shape> {
     }
     let (width, height, view) = size(&root)?;
     let mut pieces = Vec::new();
-    collect(&root, Presentation::default(), &mut pieces)?;
+    collect(
+        &root,
+        Presentation::default(),
+        Transform::identity(),
+        &mut pieces,
+    )?;
     if let Some([min_x, min_y, view_width, view_height]) = view {
         let scale = (finite(width / view_width)?, finite(height / view_height)?);
         let origin = [finite(-min_x * scale.0)?, finite(-min_y * scale.1)?];
+        let view_transform = Transform::scale(scale.0, scale.1, 1.0);
         for piece in &mut pieces {
             piece.outline = map_outline(&piece.outline, scale, origin)?;
+            if piece.stroke.is_some() {
+                piece.stroke_weight = finite(piece.stroke_weight * view_transform.plane_scale()?)?;
+            }
         }
     }
     Ok(Shape {
@@ -303,6 +312,140 @@ fn numbers(attribute: &'static str, text: &str) -> Result<Vec<f32>> {
         .collect()
 }
 
+/// A list of SVG transforms, composed in their written order.
+fn parse_transform_list(text: &str) -> Result<Transform> {
+    let mut remaining = text.trim_start();
+    let mut combined = Transform::identity();
+    while !remaining.is_empty() {
+        if remaining.starts_with(',') {
+            return Err(malformed_transform("a transform function is missing"));
+        }
+        let name_length = remaining
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_length == 0 {
+            return Err(malformed_transform("a transform function is expected"));
+        }
+        let function_name = &remaining[..name_length];
+        let after_name = remaining[name_length..].trim_start();
+        let arguments = after_name.strip_prefix('(').ok_or_else(|| {
+            malformed_transform("a transform function has no opening parenthesis")
+        })?;
+        let close = arguments.find(')').ok_or_else(|| {
+            malformed_transform("a transform function has no closing parenthesis")
+        })?;
+        let argument_values = transform_numbers(&arguments[..close])?;
+        let operation = transform_operation(function_name, &argument_values)?;
+        combined = combined.then(&operation)?;
+        remaining = arguments[close + 1..].trim_start();
+        if remaining.starts_with(',') {
+            remaining = remaining[1..].trim_start();
+            if remaining.is_empty() || remaining.starts_with(',') {
+                return Err(malformed_transform("a transform function is missing"));
+            }
+        }
+    }
+    Ok(combined)
+}
+
+/// The numbers of one SVG transform function.
+fn transform_numbers(text: &str) -> Result<Vec<f32>> {
+    let mut remaining = text.trim_start();
+    let mut values = Vec::new();
+    while !remaining.is_empty() {
+        let length = number_length(remaining);
+        if length == 0 {
+            return Err(malformed_transform("a transform argument is not a number"));
+        }
+        let number_text = &remaining[..length];
+        values.push(number("transform", number_text)?);
+        remaining = &remaining[length..];
+        let trimmed = remaining.trim_start();
+        remaining = trimmed;
+        if remaining.starts_with(',') {
+            remaining = remaining[1..].trim_start();
+            if remaining.is_empty() || remaining.starts_with(',') {
+                return Err(malformed_transform("a transform argument is missing"));
+            }
+        }
+    }
+    if values.is_empty() {
+        return Err(malformed_transform("a transform argument is missing"));
+    }
+    Ok(values)
+}
+
+/// A transform matrix built from the arguments of an SVG transform function.
+fn transform_operation(name: &str, arguments: &[f32]) -> Result<Transform> {
+    match name {
+        "matrix" => match arguments {
+            [
+                x_from_x,
+                y_from_x,
+                x_from_y,
+                y_from_y,
+                translate_x,
+                translate_y,
+            ] => Ok(Transform::from_2d_matrix([
+                *x_from_x,
+                *y_from_x,
+                *x_from_y,
+                *y_from_y,
+                *translate_x,
+                *translate_y,
+            ])),
+            _ => Err(malformed_transform("matrix needs six numbers")),
+        },
+        "translate" => match arguments {
+            [x] => Ok(Transform::translate(*x, 0.0, 0.0)),
+            [x, y] => Ok(Transform::translate(*x, *y, 0.0)),
+            _ => Err(malformed_transform("translate needs one or two numbers")),
+        },
+        "scale" => match arguments {
+            [factor] => Ok(Transform::scale(*factor, *factor, 1.0)),
+            [x, y] => Ok(Transform::scale(*x, *y, 1.0)),
+            _ => Err(malformed_transform("scale needs one or two numbers")),
+        },
+        "rotate" => match arguments {
+            [degrees] => rotation(*degrees, None),
+            [degrees, pivot_x, pivot_y] => rotation(*degrees, Some([*pivot_x, *pivot_y])),
+            _ => Err(malformed_transform("rotate needs one or three numbers")),
+        },
+        "skewX" => match arguments {
+            [degrees] => Transform::shear_x(finite(degrees.to_radians())?),
+            _ => Err(malformed_transform("skewX needs one number")),
+        },
+        "skewY" => match arguments {
+            [degrees] => Transform::shear_y(finite(degrees.to_radians())?),
+            _ => Err(malformed_transform("skewY needs one number")),
+        },
+        _ => Err(malformed_transform(
+            "the transform function is not supported",
+        )),
+    }
+}
+
+/// A rotation in degrees, about the origin or `pivot`.
+fn rotation(degrees: f32, pivot: Option<[f32; 2]>) -> Result<Transform> {
+    let angle = finite(degrees.to_radians())?;
+    let rotation = Transform::rotate_z(angle);
+    match pivot {
+        Some([x, y]) => Transform::translate(x, y, 0.0)
+            .then(&rotation)?
+            .then(&Transform::translate(-x, -y, 0.0)),
+        None => Ok(rotation),
+    }
+}
+
+/// A malformed transform declaration.
+fn malformed_transform(reason: &'static str) -> Error {
+    failure(SvgError::Malformed {
+        attribute: "transform",
+        reason,
+    })
+}
+
 /// A required length of an element.
 fn required(element: &Element, attribute: &'static str) -> Result<f32> {
     let text = element
@@ -455,12 +598,21 @@ fn piece(outline: Outline, paint: Presentation) -> Piece {
 }
 
 /// Add the pieces of an element, and of its children when it is a group, to `pieces`.
-fn collect(element: &Element, inherited: Presentation, pieces: &mut Vec<Piece>) -> Result<()> {
+fn collect(
+    element: &Element,
+    inherited: Presentation,
+    inherited_transform: Transform,
+    pieces: &mut Vec<Piece>,
+) -> Result<()> {
     let paint = presentation(element, inherited)?;
+    let transform = match element.attribute("transform") {
+        Some(text) => inherited_transform.then(&parse_transform_list(text)?)?,
+        None => inherited_transform,
+    };
     let outline = match element.name.as_str() {
         "svg" | "g" => {
             for child in &element.children {
-                collect(child, paint, pieces)?;
+                collect(child, paint, transform, pieces)?;
             }
             return Ok(());
         }
@@ -495,8 +647,47 @@ fn collect(element: &Element, inherited: Presentation, pieces: &mut Vec<Piece>) 
         }
         _ => return Ok(()),
     }?;
-    pieces.push(piece(outline, paint));
+    let outline = transformed_outline(&outline, &transform)?;
+    let mut transformed_paint = paint;
+    if transformed_paint.stroke.is_some() {
+        transformed_paint.stroke_weight =
+            finite(transformed_paint.stroke_weight * transform.plane_scale()?)?;
+    }
+    pieces.push(piece(outline, transformed_paint));
     Ok(())
+}
+
+/// Apply an affine matrix to every point of an outline.
+fn transformed_outline(outline: &Outline, transform: &Transform) -> Result<Outline> {
+    let map = |points: &[[f32; 2]]| -> Result<Vec<[f32; 2]>> {
+        points
+            .iter()
+            .map(|point| {
+                let transformed = transform.apply(point[0], point[1], 0.0)?;
+                Ok([transformed[0], transformed[1]])
+            })
+            .collect()
+    };
+    let fill = outline
+        .fill
+        .iter()
+        .map(|ring| map(ring))
+        .collect::<Result<Vec<_>>>()?;
+    let stroke = outline
+        .stroke
+        .iter()
+        .map(|subpath| {
+            Ok(Subpath {
+                points: map(&subpath.points)?,
+                closed: subpath.closed,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Outline {
+        fill,
+        stroke,
+        points: map(&outline.points)?,
+    })
 }
 
 /// The ellipse of centre (`cx`, `cy`) and radii (`rx`, `ry`).

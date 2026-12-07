@@ -26,6 +26,27 @@ impl Transform {
         }
     }
 
+    /// A two-dimensional affine matrix `[a, b, c, d, e, f]` mapping `(x, y)` to
+    /// `(a·x + c·y + e, b·x + d·y + f)`.
+    pub(crate) fn from_2d_matrix(coefficients: [f32; 6]) -> Self {
+        let [
+            x_from_x,
+            y_from_x,
+            x_from_y,
+            y_from_y,
+            translate_x,
+            translate_y,
+        ] = coefficients;
+        Transform {
+            rows: [
+                [x_from_x, x_from_y, 0.0, translate_x],
+                [y_from_x, y_from_y, 0.0, translate_y],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     /// The transform that applies `self` after `next`: `self * next` (`applyMatrix` composes
     /// this way). Every entry must stay finite.
     pub fn then(&self, next: &Transform) -> Result<Transform> {
