@@ -260,7 +260,7 @@ fn fetch() {
         ),
         (
             r"{ 'token' 'tok' 'selector' 'cpu{}' 'metaset' 'x' 'end' 3 'count' 2 } FETCH",
-            Err(r"FETCH does not support the 'metaset' parameter."),
+            Err(r"FETCH is disabled, as no key is set in 'warp.aes.metasets'."),
         ),
         (
             r"{ 'token' 'tok' 'selector' 'cpu{}' 'gts' [ ] 'end' 3 'count' 2 } FETCH",

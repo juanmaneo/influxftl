@@ -107,11 +107,14 @@ ISO 8601 dates and `P…` durations, a negative `timespan` as a `count`, swapped
 Supported: `type` (and the typed `FETCHLONG`, `FETCHDOUBLE`, `FETCHSTRING`, `FETCHBOOLEAN`),
 `boundary`, `boundary.pre`, `boundary.post`, `skip`, `step`, `timestep`, `gskip`, `gcount`,
 `keepempty`, `merge` and `priority` (read, no effect). The result is a list of series, the most
-recent datapoint of each first.
+recent datapoint of each first. A `metaset` string is read as OPB64, AES-unwrapped and gunzipped;
+a byte array is read as raw compact Thrift. Both require `warp.aes.metasets`. A MetaSet supplies
+the exact class/label identities, expiry, optional time bounds and maximum duration/count; explicit
+`boundary.pre` and `boundary.post` are refused.
 
 Not supported, and refused with `<FUNCTION> does not support the '<parameter>' parameter.`:
-`metaset`, `gts`, `extra`, `typeattr`, `selpairs`, `active.after`, `quiet.after`, `sample`,
-`wtimestamp`, `ttl`, `showuuid`, `encoders` (when `true`).
+`gts`, `extra`, `typeattr`, `selpairs`, `active.after`, `quiet.after`, `sample`, `wtimestamp`,
+`ttl`, `showuuid`, `encoders` (when `true`).
 
 ## `FIND`, `FINDSETS`, `FINDSTATS`
 
@@ -129,9 +132,8 @@ and `error.rate` (`0.0`).
 class and labels selectors select into a MetaSet, the way Warp 10 does (DIVERGENCES §39). The
 bounds are `NaN` when unset and the TTL is in time units. The result is an OrderPreservingBase64
 string. The AES key is the stack's configuration property `warp.aes.metasets` (`hex:` or
-`base64:`, 128, 192 or 256 bits): without it `METASET` is disabled, as in Warp 10. The influxftl
-binary sets no configuration property, so there `METASET` is disabled. `FETCH` does not read the
-sets back yet (its `metaset` parameter is refused).
+`base64:`, 128, 192 or 256 bits): without it `METASET` and `FETCH` of a MetaSet are disabled, as
+in Warp 10. The influxftl binary sets no configuration property, so neither is enabled there.
 
 ## `UPDATE`, `META`, `METADIFF`, `DELETE`
 

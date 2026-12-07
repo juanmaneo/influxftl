@@ -395,5 +395,5 @@ like Java and `ERROR` reports their class (§19 of `DIVERGENCES.md`). Items 1 to
    Processing's core library is LGPL-2.1 (upstream README, "License & Copyright", checked on
    16 Nov 2026; §8). Their glyphs are bitmaps written for this product, not Processing's fonts,
    and their advances are the metrics of Noto fonts (SIL OFL 1.1, `NOTICE`; DIVERGENCES §44).
-   The datastore functions on InfluxDB 3 are done (DIVERGENCES §34), and `METASET` seals the sets
-   of Warp 10 (§39; the binary has no key configured yet).
+   The datastore functions on InfluxDB 3 are done (DIVERGENCES §34), and `METASET` seals Warp 10
+   sets while `FETCH` reads them (DIVERGENCES §39; the binary has no key configured yet).

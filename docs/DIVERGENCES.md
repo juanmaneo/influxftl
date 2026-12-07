@@ -1113,9 +1113,10 @@ of lists fail with the `ClassCastException` Warp 10 raises after it checks them.
 
 `FETCH`, `FIND`, `FINDSETS`, `FINDSTATS`, `UPDATE`, `META`, `METADIFF` and `DELETE` work on the
 datastore a host connects (InfluxDB 3, or the one in memory) and not on Warp 10's Directory and
-Store: tokens are accepted and ignored, there is no producer / owner / application, and the
-parameters tied to Warp 10's storage are refused. `METASET` builds the sets of Warp 10 (§39).
-`docs/DATASTORE.md` lists what is supported. The time range of a fetch is Warp 10's (`FETCH.computeTimeRange`).
+`Store: tokens are accepted and ignored, there is no producer / owner / application, and the
+parameters tied to Warp 10's storage are refused. `METASET` builds and `FETCH` reads MetaSets
+(§39). `docs/DATASTORE.md` lists what is supported. The time range of a fetch is Warp 10's
+(`FETCH.computeTimeRange`).
 
 ## 33. `->SSSS` and `SSSS->`
 
@@ -1326,12 +1327,14 @@ The divergences:
 - The token is recorded, not verified: the runtime reads no Warp 10 token, so the constraints of
   a read token (`nofind`, `nofetch`, the labels a token adds) do not apply.
 - The gzip bytes come from the Rust deflate, not from Java's zlib, so the output can differ from
-  Warp 10's for the same series (the bytes were not compared). The unwrapped content is the same structure, and the field
-  order is that of the IDL; a Warp 10 `FETCH` reading the set back was not checked here.
-- `FETCH` does not read a set back (its `metaset` parameter is refused), so the sets only serve
-  Warp 10.
+  Warp 10's for the same series (the bytes were not compared). The unwrapped content is the same
+  structure, and the field order is that of the IDL; interoperability with a Warp 10 `FETCH` has
+  not been checked.
+- `FETCH` reads OPB64 strings as AES-wrapped, gzipped compact Thrift and byte arrays as raw
+  compact Thrift. It checks expiry and applies the stored metadata and bounds. The token remains
+  recorded but ignored, as the runtime has no token verifier.
 - The key is the configuration property `warp.aes.metasets`. The binary sets no configuration,
-  so there `METASET` is disabled, as Warp 10 is without a key.
+  so there `METASET` and MetaSet-backed `FETCH` are disabled, as Warp 10 is without a key.
 - The series limit that Warp 10 applies to the series of `FIND` and `METASET` is not applied,
   as for `FIND`.
 

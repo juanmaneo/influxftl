@@ -8,9 +8,9 @@
 //!
 //! The runtime has no Warp 10 token (InfluxDB authenticates the requests): the `token`
 //! parameter has to be there, as it is in a script written for Warp 10, and is not read. The
-//! parameters that depend on Warp 10's storage (`metaset`, `gts`, `extra`, `typeattr`,
-//! `selpairs`, `active.after`, `quiet.after`, `sample`, `wtimestamp`, `ttl`, `showuuid`,
-//! `encoders`) fail with [`DatastoreError::Unsupported`]; `docs/DATASTORE.md` has the details.
+//! parameters that depend on Warp 10's storage (`gts`, `extra`, `typeattr`, `selpairs`,
+//! `active.after`, `quiet.after`, `sample`, `wtimestamp`, `ttl`, `showuuid`, `encoders`) fail
+//! with [`DatastoreError::Unsupported`]; `docs/DATASTORE.md` has the details.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,22 +19,23 @@ use indexmap::IndexMap;
 
 use super::Entry;
 use super::args::{fail, fail_with_cause};
-use super::compression::gzip_vec;
-use super::crypto::{Kek, aes_wrap};
+use super::compression::{gzip_vec, ungzip_bytes};
+use super::crypto::{Kek, aes_unwrap, aes_wrap};
 use super::misc::TIME_UNITS_PER_MS;
 use super::runtime::current_time;
 use super::selectors::parse_selector_text;
 use super::strings::base64_decode;
 use crate::datastore::{
-    Datastore, DeleteRequest, FetchRequest, RangeNames, Selector, compute_time_range, get_timestamp,
+    Datastore, DeleteRequest, FetchRequest, RangeNames, Selector, compute_time_range,
+    get_timestamp, length,
 };
 use crate::encoder::GtsEncoder;
-use crate::encoding::{hex_decode, opb64_encode};
+use crate::encoding::{hex_decode, opb64_decode, opb64_encode};
 use crate::error::datastore::DatastoreError;
-use crate::error::{Error, Result};
+use crate::error::{Error, IoFailure, Result};
 use crate::gts::{GeoTimeSerie, Metadata, Type};
 use crate::stack::Stack;
-use crate::thrift::{MetaSet, serialize_metaset};
+use crate::thrift::{MetaSet, deserialize_metaset, serialize_metaset};
 use crate::value::{Value, ValueKind};
 
 /// The functions of this module.
@@ -212,10 +213,37 @@ fn fetch_list(name: &str, list: &[Value]) -> Result<Params> {
     Ok(map)
 }
 
+/// The selectors for the exact metadata identities in a MetaSet. The regular datastore
+/// selectors are a superset (they also match attributes and permit extra labels), so FETCH
+/// filters the results by identity after the datastore returns them.
+fn metaset_selectors(metaset: &MetaSet) -> Vec<Selector> {
+    metaset
+        .metadatas
+        .iter()
+        .filter_map(|metadata| {
+            metadata.name.as_ref().map(|name| {
+                let class = if name.starts_with(['=', '~']) {
+                    format!("={name}")
+                } else {
+                    name.clone()
+                };
+                Selector {
+                    class,
+                    labels: metadata
+                        .labels
+                        .iter()
+                        .map(|(label, value)| (label.clone(), format!("={value}")))
+                        .collect(),
+                }
+            })
+        })
+        .collect()
+}
+
 /// `FETCH.paramsFromMap` and what follows it: the request of a map of parameters.
 #[allow(clippy::too_many_lines)]
-fn fetch_params(name: &str, map: &mut Params) -> Result<FetchParams> {
-    for parameter in ["metaset", "gts", "extra", "typeattr", "selpairs"] {
+fn fetch_params(name: &str, map: &mut Params, metaset: Option<&MetaSet>) -> Result<FetchParams> {
+    for parameter in ["gts", "extra", "typeattr", "selpairs"] {
         if has(map, parameter) {
             return Err(unsupported(name, parameter));
         }
@@ -223,11 +251,22 @@ fn fetch_params(name: &str, map: &mut Params) -> Result<FetchParams> {
     if !has(map, "token") {
         return Err(fail(name, "Missing 'token' parameter"));
     }
-    let Some(selectors) = selectors_param(name, map)? else {
-        return Err(fail(
-            name,
-            "Missing 'metaset', 'gts', 'selector', 'selectors' or 'class' and 'labels' parameters.",
-        ));
+    let selectors = if let Some(metaset) = metaset {
+        if has(map, "boundary.pre") || has(map, "boundary.post") {
+            return Err(fail(
+                name,
+                "MetaSet cannot be used with 'boundary.pre' or 'boundary.post'.",
+            ));
+        }
+        metaset_selectors(metaset)
+    } else {
+        let Some(selectors) = selectors_param(name, map)? else {
+            return Err(fail(
+                name,
+                "Missing 'metaset', 'gts', 'selector', 'selectors' or 'class' and 'labels' parameters.",
+            ));
+        };
+        selectors
     };
     // A negative timespan is a count.
     if let Some(Value::Long(timespan)) = get(map, "timespan")
@@ -247,7 +286,11 @@ fn fetch_params(name: &str, map: &mut Params) -> Result<FetchParams> {
         map.insert(Value::from("count"), Value::Long(-timespan));
         map.shift_remove(&Value::from("timespan"));
     }
-    let count = match get(map, "count") {
+    let now = current_time();
+    if metaset.is_some() && !has(map, "end") && !(has(map, "start") && has(map, "timespan")) {
+        map.insert(Value::from("end"), Value::Long(now));
+    }
+    let mut count = match get(map, "count") {
         None => None,
         Some(Value::Long(count)) => Some(*count),
         Some(other) => return Err(Error::class_cast(other.kind(), ValueKind::Long)),
@@ -258,15 +301,48 @@ fn fetch_params(name: &str, map: &mut Params) -> Result<FetchParams> {
         timespan: "timespan",
         count: "count",
     };
-    let range = compute_time_range(
+    let mut range = compute_time_range(
         get(map, "start"),
         get(map, "end"),
         get(map, "timespan"),
         get(map, "count"),
         names,
-        current_time(),
+        now,
     )
     .map_err(|err| Error::with_cause(format!("{name} given invalid parameters."), err))?;
+    if let Some(set) = metaset {
+        if let Some(notbefore) = set.notbefore {
+            range.start = range.start.max(notbefore);
+        }
+        if let Some(notafter) = set.notafter {
+            range.end = range.end.min(notafter);
+        }
+        if let Some(maxduration) = set.maxduration {
+            if maxduration >= 0 {
+                let maxduration_end = Value::Long(range.end);
+                let maxduration_span = Value::Long(maxduration);
+                let limited_range = compute_time_range(
+                    None,
+                    Some(&maxduration_end),
+                    Some(&maxduration_span),
+                    None,
+                    names,
+                    now,
+                )
+                .map_err(|err| {
+                    Error::with_cause(format!("{name} given invalid parameters."), err)
+                })?;
+                range.start = range.start.max(limited_range.start);
+            } else {
+                let limit = if maxduration == i64::MIN {
+                    i64::MAX
+                } else {
+                    -maxduration
+                };
+                count = Some(count.map_or(limit, |count| count.min(limit)));
+            }
+        }
+    }
     let value_type = match get(map, "type").map(ToString::to_string) {
         None => None,
         Some(text) => Some(match text.to_ascii_uppercase().as_str() {
@@ -356,12 +432,34 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
         Value::List(list) => fetch_list(name, &list.borrow())?,
         _ => return Err(fail(name, "expects a map or a list as parameter.")),
     };
+    let metaset = get(&map, "metaset")
+        .map(|value| read_metaset(stack, name, value))
+        .transpose()?;
     let FetchParams {
         mut request,
         value_type,
-    } = fetch_params(name, &mut map)?;
+    } = fetch_params(name, &mut map, metaset.as_ref())?;
     request.value_type = forced.or(value_type);
-    let series = datastore(stack, name)?.fetch(&request)?;
+    let metaset_pagination = metaset
+        .as_ref()
+        .map(|_| (request.series_skip, request.series_count));
+    if metaset_pagination.is_some() {
+        request.series_skip = 0;
+        request.series_count = i64::MAX;
+    }
+    let mut series = datastore(stack, name)?.fetch(&request)?;
+    if let (Some(set), Some((series_skip, series_count))) = (&metaset, metaset_pagination) {
+        series.retain(|gts| {
+            set.metadatas.iter().any(|metadata| {
+                gts.metadata.name == metadata.name && gts.metadata.labels == metadata.labels
+            })
+        });
+        series = series
+            .into_iter()
+            .skip(length(series_skip))
+            .take(length(series_count))
+            .collect();
+    }
     stack.push(Value::list(
         series
             .into_iter()
@@ -569,6 +667,49 @@ fn metaset_bound(value: &Value, name: &str, requirement: &str) -> Result<Option<
         Value::Double(bound) if bound.is_nan() => Ok(None),
         _ => Err(fail(name, requirement)),
     }
+}
+
+/// Read the OPB64/AES/gzip MetaSet or its raw compact-Thrift byte representation.
+fn read_metaset(stack: &Stack, name: &str, value: &Value) -> Result<MetaSet> {
+    let kek = metasets_key(stack, name)?;
+    let thrift = match value {
+        Value::String(text) => {
+            let ascii: String = text
+                .chars()
+                .map(|character| if character.is_ascii() { character } else { '?' })
+                .collect();
+            let wrapped = opb64_decode(&ascii)?;
+            let Some(compressed) = aes_unwrap(&kek, &wrapped) else {
+                return Err(fail(name, "encountered undecipherable MetaSet data."));
+            };
+            ungzip_bytes(&compressed).map_err(|cause| {
+                fail_with_cause(
+                    name,
+                    "encountered an error while decompressing MetaSet.",
+                    Error::from(IoFailure::from(cause)),
+                )
+            })?
+        }
+        Value::Bytes(bytes) => bytes.to_vec(),
+        _ => return Err(fail(name, "expects a MetaSet string or byte array.")),
+    };
+    let metaset = deserialize_metaset(&thrift).map_err(|cause| {
+        let malformed = cause.is_malformed_input();
+        let error: Error = cause.into();
+        if malformed {
+            fail_with_cause(
+                name,
+                "encountered an error while reading MetaSet data.",
+                error,
+            )
+        } else {
+            error
+        }
+    })?;
+    if metaset.expiry < current_time() / TIME_UNITS_PER_MS {
+        return Err(fail(name, "MetaSet has expired."));
+    }
+    Ok(metaset)
 }
 
 /// `METASET`: the series that a class selector and labels selectors select, sealed in a

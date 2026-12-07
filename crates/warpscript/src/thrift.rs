@@ -487,6 +487,30 @@ impl<'a> Reader<'a> {
         Ok(metadata)
     }
 
+    fn read_metaset(&mut self) -> Result<MetaSet> {
+        let mut metaset = MetaSet::default();
+        self.read_struct_begin();
+        loop {
+            match self.read_field_begin()? {
+                (STOP, _) => break,
+                (I64, 1) => metaset.expiry = self.read_i64()?,
+                (STRING, 2) => metaset.token = self.read_string()?,
+                (LIST, 3) => {
+                    let (_, size) = self.read_list_begin()?;
+                    for _ in 0..size {
+                        metaset.metadatas.push(self.read_metadata()?);
+                    }
+                }
+                (I64, 4) => metaset.maxduration = Some(self.read_i64()?),
+                (I64, 5) => metaset.notbefore = Some(self.read_i64()?),
+                (I64, 6) => metaset.notafter = Some(self.read_i64()?),
+                (field_type, _) => self.skip(field_type, 0)?,
+            }
+        }
+        self.read_struct_end();
+        Ok(metaset)
+    }
+
     fn read_wrapper(&mut self) -> Result<GtsWrapper> {
         let mut wrapper = GtsWrapper::default();
         self.read_struct_begin();
@@ -513,8 +537,13 @@ impl<'a> Reader<'a> {
 }
 
 /// `TDeserializer.deserialize` of a `GTSWrapper`. Trailing bytes are ignored.
-pub fn deserialize_wrapper(bytes: &[u8]) -> Result<GtsWrapper> {
-    Reader::new(bytes).read_wrapper()
+pub fn deserialize_wrapper(buf: &[u8]) -> Result<GtsWrapper> {
+    Reader::new(buf).read_wrapper()
+}
+
+/// Deserialize the compact-Thrift `MetaSet` written by `METASET`.
+pub fn deserialize_metaset(buf: &[u8]) -> Result<MetaSet> {
+    Reader::new(buf).read_metaset()
 }
 
 // -----------------------------------------------------------------------------------------
