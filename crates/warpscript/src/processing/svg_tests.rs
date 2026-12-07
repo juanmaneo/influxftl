@@ -560,6 +560,33 @@ fn smooth_cubic_curves_reflect_only_the_previous_cubic_control() {
 }
 
 #[test]
+fn smooth_quadratic_curves_reflect_the_previous_quadratic_control() {
+    let absolute = outline_of("M0 0 Q2 4 4 0 T8 0 T12 0");
+    let absolute_explicit = outline_of("M0 0 Q2 4 4 0 Q6 -4 8 0 Q10 4 12 0");
+    assert_eq!(absolute, absolute_explicit);
+
+    let relative = outline_of("m0 0 q2 4 4 0 t4 0 4 0");
+    assert_eq!(relative, absolute_explicit);
+}
+
+#[test]
+fn an_initial_smooth_quadratic_uses_the_current_point_as_its_control() {
+    assert_eq!(outline_of("M2 3 T6 7"), outline_of("M2 3 Q2 3 6 7"));
+}
+
+#[test]
+fn a_line_or_cubic_clears_the_smooth_quadratic_control() {
+    assert_eq!(
+        outline_of("M0 0 Q2 4 4 0 L6 0 T10 0"),
+        outline_of("M0 0 Q2 4 4 0 L6 0 Q6 0 10 0")
+    );
+    assert_eq!(
+        outline_of("M0 0 Q2 4 4 0 C5 1 6 1 7 0 T11 0"),
+        outline_of("M0 0 Q2 4 4 0 C5 1 6 1 7 0 Q7 0 11 0")
+    );
+}
+
+#[test]
 fn numbers_read_decimals_exponents_and_signs() {
     // `1.5.5` is the two numbers 1.5 and .5.
     assert_eq!(
@@ -618,6 +645,10 @@ fn path_data_that_is_malformed_is_refused() {
         path_refused("Q2 4 4 0"),
         SvgError::Malformed { attribute: "d", .. }
     ));
+    assert!(matches!(
+        path_refused("T1 1"),
+        SvgError::Malformed { attribute: "d", .. }
+    ));
 }
 
 #[test]
@@ -625,10 +656,6 @@ fn commands_that_are_not_read_are_refused() {
     assert_eq!(
         path_refused("M0 0 A1 1 0 0 1 2 2"),
         SvgError::PathCommand { command: 'A' }
-    );
-    assert_eq!(
-        path_refused("M0 0 T1 1"),
-        SvgError::PathCommand { command: 'T' }
     );
     // An exponent with no digits is not part of its number, so its `e` is read as a command.
     assert!(matches!(
@@ -661,6 +688,15 @@ fn path_coordinates_that_overflow_are_refused() {
     );
     assert_eq!(error_of(&path_document("M3e38 0 q3e38 0 0 0")), overflow);
     assert_eq!(error_of(&path_document("M3e38 0 q0 0 3e38 0")), overflow);
+    assert_eq!(
+        error_of(&path_document("M3e38 0 Q0 0 3e38 0 T0 0")),
+        overflow
+    );
+    assert_eq!(error_of(&path_document("M3e38 0 t3e38 0")), overflow);
+    assert_eq!(
+        error_of(&path_document("M0 0 Q1e38 0 1e38 0 T-3e38 0")),
+        overflow
+    );
     assert_eq!(
         error_of(&path_document("M2e38 0 C0 0 -2e38 0 2e38 0 S0 0 1 1")),
         negative
@@ -728,6 +764,7 @@ fn a_command_with_too_few_numbers_is_refused() {
     assert_eq!(path_refused("M0 0 V"), too_few);
     assert_eq!(path_refused("M0 0 C1 1 2 2"), too_few);
     assert_eq!(path_refused("M0 0 Q1 1 2"), too_few);
+    assert_eq!(path_refused("M0 0 T1"), too_few);
 }
 
 #[test]
