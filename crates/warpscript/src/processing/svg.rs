@@ -6,7 +6,7 @@
 //! groups around it, with SVG's defaults: a black fill and no stroke.
 //!
 //! What is not read is not drawn: other elements, transforms, `style` attributes and gradients
-//! are ignored, and the path command `A` is refused (see `DIVERGENCES.md`).
+//! are ignored (see `DIVERGENCES.md`).
 
 use super::curve::bezier_steps;
 use super::draw::Outline;
@@ -466,11 +466,12 @@ fn points(element: &Element) -> Result<Vec<[f32; 2]>> {
     Ok(pairs.to_vec())
 }
 
-/// A token of path data: a command letter, or a number.
+/// A token of path data: a command letter, a number, or a single-character arc flag.
 #[derive(Clone, Copy, Debug)]
 enum Token {
     Command(char),
     Number(f32),
+    ArcFlag(bool),
 }
 
 /// The tokens of path data. Separators are spaces and commas; a number is read as far as its
@@ -478,6 +479,7 @@ enum Token {
 fn tokens(text: &str) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut rest = text;
+    let mut arc_parameter = None;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
         let Some(first) = rest.chars().next() else {
@@ -487,10 +489,21 @@ fn tokens(text: &str) -> Result<Vec<Token>> {
             let (_, after) = rest.split_at(first.len_utf8());
             tokens.push(Token::Command(first));
             rest = after;
+            arc_parameter = if matches!(first, 'A' | 'a') {
+                Some(0)
+            } else {
+                None
+            };
+        } else if matches!(arc_parameter, Some(3 | 4)) && matches!(first, '0' | '1') {
+            // SVG arc flags are single characters and may touch the next flag or coordinate.
+            tokens.push(Token::ArcFlag(first == '1'));
+            rest = rest.split_at(first.len_utf8()).1;
+            arc_parameter = next_arc_parameter(arc_parameter);
         } else if first.is_ascii_digit() || matches!(first, '+' | '-' | '.') {
             let (number_text, after) = rest.split_at(number_length(rest));
             tokens.push(Token::Number(number("d", number_text)?));
             rest = after;
+            arc_parameter = next_arc_parameter(arc_parameter);
         } else {
             return Err(failure(SvgError::Malformed {
                 attribute: "d",
@@ -498,6 +511,11 @@ fn tokens(text: &str) -> Result<Vec<Token>> {
             }));
         }
     }
+}
+
+/// The next parameter in a repeated SVG arc command.
+fn next_arc_parameter(parameter: Option<usize>) -> Option<usize> {
+    parameter.map(|index| (index + 1) % 7)
 }
 
 /// The length of the number that starts `text`, by the syntax of SVG numbers.
@@ -550,6 +568,24 @@ fn take<const N: usize>(tokens: &[Token], index: &mut usize) -> Result<[f32; N]>
         }
     }
     Ok(values)
+}
+
+/// The next arc flag, or an error if the path has a number where only `0` or `1` is valid.
+fn take_arc_flag(tokens: &[Token], index: &mut usize) -> Result<bool> {
+    match tokens.get(*index) {
+        Some(Token::ArcFlag(flag)) => {
+            *index += 1;
+            Ok(*flag)
+        }
+        Some(Token::Number(_)) => Err(failure(SvgError::Malformed {
+            attribute: "d",
+            reason: "an arc flag must be 0 or 1",
+        })),
+        _ => Err(failure(SvgError::Malformed {
+            attribute: "d",
+            reason: "a command with too few numbers",
+        })),
+    }
 }
 
 /// The subpaths of a path being read, and the point the path is at.
@@ -617,6 +653,112 @@ impl PathBuilder {
         ])
     }
 
+    fn arc_to(
+        &mut self,
+        radii: [f32; 2],
+        rotation: f32,
+        large_arc: bool,
+        sweep: bool,
+        end: [f32; 2],
+    ) -> Result<()> {
+        if same_point(self.current, end) {
+            return Ok(());
+        }
+        let radius_x = f64::from(radii[0].abs());
+        let radius_y = f64::from(radii[1].abs());
+        if radius_x == 0.0 || radius_y == 0.0 {
+            return self.line_to(end);
+        }
+
+        let start_x = f64::from(self.current[0]);
+        let start_y = f64::from(self.current[1]);
+        let end_x = f64::from(end[0]);
+        let end_y = f64::from(end[1]);
+        let rotation_radians = f64::from(rotation).rem_euclid(360.0).to_radians();
+        let rotation_cos = rotation_radians.cos();
+        let rotation_sin = rotation_radians.sin();
+        let half_dx = (start_x - end_x) / 2.0;
+        let half_dy = (start_y - end_y) / 2.0;
+        let x_prime = rotation_cos * half_dx + rotation_sin * half_dy;
+        let y_prime = -rotation_sin * half_dx + rotation_cos * half_dy;
+        let mut corrected_rx = radius_x;
+        let mut corrected_ry = radius_y;
+        let mut radius_ratio =
+            x_prime.powi(2) / corrected_rx.powi(2) + y_prime.powi(2) / corrected_ry.powi(2);
+        if radius_ratio > 1.0 {
+            let correction = radius_ratio.sqrt();
+            corrected_rx *= correction;
+            corrected_ry *= correction;
+            radius_ratio =
+                x_prime.powi(2) / corrected_rx.powi(2) + y_prime.powi(2) / corrected_ry.powi(2);
+        }
+
+        let center_sign = if large_arc == sweep { -1.0 } else { 1.0 };
+        let center_scale = center_sign * ((1.0 - radius_ratio).max(0.0) / radius_ratio).sqrt();
+        let center_x_prime = center_scale * corrected_rx * y_prime / corrected_ry;
+        let center_y_prime = center_scale * -corrected_ry * x_prime / corrected_rx;
+        let center = [
+            rotation_cos * center_x_prime - rotation_sin * center_y_prime
+                + f64::midpoint(start_x, end_x),
+            rotation_sin * center_x_prime
+                + rotation_cos * center_y_prime
+                + f64::midpoint(start_y, end_y),
+        ];
+        let start_unit_x = (x_prime - center_x_prime) / corrected_rx;
+        let start_unit_y = (y_prime - center_y_prime) / corrected_ry;
+        let end_unit_x = (-x_prime - center_x_prime) / corrected_rx;
+        let end_unit_y = (-y_prime - center_y_prime) / corrected_ry;
+        let start_angle = start_unit_y.atan2(start_unit_x);
+        let mut sweep_angle = (start_unit_x * end_unit_y - start_unit_y * end_unit_x)
+            .atan2(start_unit_x * end_unit_x + start_unit_y * end_unit_y);
+        if !sweep && sweep_angle > 0.0 {
+            sweep_angle -= 2.0 * std::f64::consts::PI;
+        } else if sweep && sweep_angle < 0.0 {
+            sweep_angle += 2.0 * std::f64::consts::PI;
+        }
+
+        let absolute_sweep = sweep_angle.abs();
+        let segment_count = if absolute_sweep <= std::f64::consts::FRAC_PI_2 {
+            1
+        } else if absolute_sweep <= std::f64::consts::PI {
+            2
+        } else if absolute_sweep <= 3.0 * std::f64::consts::FRAC_PI_2 {
+            3
+        } else {
+            4
+        };
+        let segment_angle = sweep_angle / f64::from(segment_count);
+        // This fixed small count is exactly representable as f64.
+        let fraction_step = 1.0 / (CURVE_STEPS as f64);
+        let mut segment_start = start_angle;
+        for segment in 0..segment_count {
+            let segment_end = segment_start + segment_angle;
+            let mut fraction = 0.0;
+            for sample in 0..CURVE_STEPS {
+                fraction += fraction_step;
+                let angle = if sample + 1 == CURVE_STEPS {
+                    segment_end
+                } else {
+                    segment_start + segment_angle * fraction
+                };
+                let point = if sample + 1 == CURVE_STEPS && segment + 1 == segment_count {
+                    end
+                } else {
+                    arc_point(
+                        center,
+                        [corrected_rx, corrected_ry],
+                        rotation_cos,
+                        rotation_sin,
+                        angle,
+                    )?
+                };
+                self.line_to(point)?;
+            }
+            segment_start = segment_end;
+        }
+        Ok(())
+    }
+
     fn close(&mut self) {
         if let Some(subpath) = self.subpaths.last_mut() {
             subpath.closed = true;
@@ -624,6 +766,32 @@ impl PathBuilder {
         self.current = self.start;
         self.open = false;
     }
+}
+
+/// Whether two finite points have the same coordinates, treating signed zeros as equal.
+fn same_point(first: [f32; 2], second: [f32; 2]) -> bool {
+    first.into_iter().zip(second).all(|(left, right)| {
+        let left_bits = left.to_bits();
+        let right_bits = right.to_bits();
+        left_bits == right_bits || left_bits << 1 == 0 && right_bits << 1 == 0
+    })
+}
+
+/// A point on the rotated ellipse of an arc, narrowed to the path's coordinate type.
+fn arc_point(
+    center: [f64; 2],
+    radii: [f64; 2],
+    rotation_cos: f64,
+    rotation_sin: f64,
+    angle: f64,
+) -> Result<[f32; 2]> {
+    let ellipse_x = radii[0] * angle.cos();
+    let ellipse_y = radii[1] * angle.sin();
+    let x = center[0] + rotation_cos * ellipse_x - rotation_sin * ellipse_y;
+    let y = center[1] + rotation_sin * ellipse_x + rotation_cos * ellipse_y;
+    // The path stores f32 coordinates; narrowing an out-of-range result becomes infinity and fails
+    // the finite check rather than silently drawing an invalid point.
+    Ok([finite(x as f32)?, finite(y as f32)?])
 }
 
 /// The outline of path data: each subpath is stroked, and filled as a ring.
@@ -701,6 +869,14 @@ fn path(text: &str) -> Result<Outline> {
                     let second = two_thirds_toward(end, control)?;
                     builder.curve_to(first, second, end)?;
                     builder.last_quadratic_control = Some(control);
+                }
+                'A' => {
+                    let [radius_x, radius_y, rotation] = take::<3>(&tokens, &mut index)?;
+                    let large_arc = take_arc_flag(&tokens, &mut index)?;
+                    let sweep = take_arc_flag(&tokens, &mut index)?;
+                    let [x, y] = take::<2>(&tokens, &mut index)?;
+                    let end = builder.point(relative, [x, y])?;
+                    builder.arc_to([radius_x, radius_y], rotation, large_arc, sweep, end)?;
                 }
                 'Z' => {
                     builder.close();

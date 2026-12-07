@@ -584,6 +584,111 @@ fn a_line_or_cubic_clears_the_smooth_quadratic_control() {
         outline_of("M0 0 Q2 4 4 0 C5 1 6 1 7 0 T11 0"),
         outline_of("M0 0 Q2 4 4 0 C5 1 6 1 7 0 Q7 0 11 0")
     );
+    assert_eq!(
+        outline_of("M0 0 Q2 4 4 0 A0 1 0 0 1 6 0 T10 0"),
+        outline_of("M0 0 Q2 4 4 0 L6 0 Q6 0 10 0")
+    );
+}
+
+#[test]
+fn elliptical_arcs_follow_the_sweep_and_large_arc_flags() {
+    let positive = outline_of("M10 0 A10 10 0 0 1 -10 0").stroke[0]
+        .points
+        .clone();
+    assert_eq!(positive.len(), 41);
+    assert!(near(positive[20], [0.0, 10.0]));
+    assert_eq!(positive[40], [-10.0, 0.0]);
+
+    let negative = outline_of("M10 0 A10 10 0 0 0 -10 0").stroke[0]
+        .points
+        .clone();
+    assert_eq!(negative.len(), 41);
+    assert!(near(negative[20], [0.0, -10.0]));
+
+    let short = outline_of("M10 0 A10 10 0 0 1 0 10").stroke[0]
+        .points
+        .clone();
+    let long = outline_of("M10 0 A10 10 0 1 1 0 10").stroke[0]
+        .points
+        .clone();
+    assert_eq!(short.len(), 21);
+    assert_eq!(long.len(), 61);
+}
+
+#[test]
+fn elliptical_arcs_read_relative_repeated_and_adjacent_flags() {
+    let relative = outline_of("M10 0 a10 10 0 0 1 -10 10 10 10 0 0 1 10 -10");
+    let absolute = outline_of("M10 0 A10 10 0 0 1 0 10 A10 10 0 0 1 10 0");
+    assert_eq!(relative, absolute);
+    assert_eq!(
+        outline_of("M10 0 A10 10 0 0110 10"),
+        outline_of("M10 0 A10 10 0 0 1 10 10")
+    );
+}
+
+#[test]
+fn elliptical_arcs_read_rotation_and_correct_small_radii() {
+    let rotated = outline_of("M0 10 A10 5 90 0 1 -5 0").stroke[0]
+        .points
+        .clone();
+    assert_eq!(rotated.len(), 21);
+    assert!(near(
+        rotated[10],
+        [-5.0 / 2.0_f32.sqrt(), 10.0 / 2.0_f32.sqrt()]
+    ));
+
+    let corrected = outline_of("M0 0 A1 1 0 0 1 10 0").stroke[0].points.clone();
+    assert_eq!(corrected.len(), 41);
+    assert!(near(corrected[20], [5.0, -5.0]));
+    assert_eq!(corrected[40], [10.0, 0.0]);
+}
+
+#[test]
+fn degenerate_elliptical_arcs_become_lines_or_nothing() {
+    assert_eq!(
+        outline_of("M0 0 A0 4 30 1 1 5 0").stroke[0].points,
+        vec![[0.0, 0.0], [5.0, 0.0]]
+    );
+    assert_eq!(
+        outline_of("M0 0 A4 4 30 1 1 0 0").stroke[0].points,
+        vec![[0.0, 0.0]]
+    );
+    assert_eq!(
+        outline_of("M10 0 A-10 -10 0 0 1 -10 0"),
+        outline_of("M10 0 A10 10 0 0 1 -10 0")
+    );
+}
+
+#[test]
+fn invalid_elliptical_arc_flags_and_missing_parameters_are_refused() {
+    assert_eq!(
+        path_refused("M0 0 A10 10 0 2 0 5 5"),
+        SvgError::Malformed {
+            attribute: "d",
+            reason: "an arc flag must be 0 or 1",
+        }
+    );
+    assert_eq!(
+        path_refused("M0 0 A10 10 0 0 1 5"),
+        SvgError::Malformed {
+            attribute: "d",
+            reason: "a command with too few numbers",
+        }
+    );
+    assert_eq!(
+        path_refused("M0 0 A10 10 0 0"),
+        SvgError::Malformed {
+            attribute: "d",
+            reason: "a command with too few numbers",
+        }
+    );
+    assert_eq!(
+        path_refused("A10 10 0 0 1 5 5"),
+        SvgError::Malformed {
+            attribute: "d",
+            reason: "a path that does not begin with a move",
+        }
+    );
 }
 
 #[test]
@@ -654,8 +759,8 @@ fn path_data_that_is_malformed_is_refused() {
 #[test]
 fn commands_that_are_not_read_are_refused() {
     assert_eq!(
-        path_refused("M0 0 A1 1 0 0 1 2 2"),
-        SvgError::PathCommand { command: 'A' }
+        path_refused("M0 0 X1 1"),
+        SvgError::PathCommand { command: 'X' }
     );
     // An exponent with no digits is not part of its number, so its `e` is read as a command.
     assert!(matches!(
@@ -693,6 +798,14 @@ fn path_coordinates_that_overflow_are_refused() {
         overflow
     );
     assert_eq!(error_of(&path_document("M3e38 0 t3e38 0")), overflow);
+    assert_eq!(
+        error_of(&path_document("M3e38 0 a3 3 0 0 1 3e38 0")),
+        overflow
+    );
+    assert_eq!(
+        error_of(&path_document("M0 0 A3.4e38 3.4e38 0 1 1 1 0")),
+        negative
+    );
     assert_eq!(
         error_of(&path_document("M0 0 Q1e38 0 1e38 0 T-3e38 0")),
         overflow
