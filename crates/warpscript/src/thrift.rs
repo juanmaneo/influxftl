@@ -487,6 +487,23 @@ impl<'a> Reader<'a> {
         Ok(metadata)
     }
 
+    fn read_secure_script(&mut self) -> Result<SecureScriptPayload> {
+        let mut payload = SecureScriptPayload::default();
+        self.read_struct_begin();
+        loop {
+            match self.read_field_begin()? {
+                (STOP, _) => break,
+                (I64, 1) => payload.timestamp = self.read_i64()?,
+                (STRING, 2) => payload.key = self.read_string()?,
+                (STRING, 3) => payload.script = self.read_binary()?,
+                (BOOL, 4) => payload.compressed = self.read_bool()?,
+                (field_type, _) => self.skip(field_type, 0)?,
+            }
+        }
+        self.read_struct_end();
+        Ok(payload)
+    }
+
     fn read_metaset(&mut self) -> Result<MetaSet> {
         let mut metaset = MetaSet::default();
         self.read_struct_begin();
@@ -539,6 +556,15 @@ impl<'a> Reader<'a> {
 /// `TDeserializer.deserialize` of a `GTSWrapper`. Trailing bytes are ignored.
 pub fn deserialize_wrapper(buf: &[u8]) -> Result<GtsWrapper> {
     Reader::new(buf).read_wrapper()
+}
+
+/// Deserialize the compact-Thrift `SecureScript` structure. Trailing bytes are ignored.
+///
+/// # Errors
+///
+/// The input is truncated, malformed, or contains an invalid Compact-Thrift field.
+pub fn deserialize_secure_script(buf: &[u8]) -> Result<SecureScriptPayload> {
+    Reader::new(buf).read_secure_script()
 }
 
 /// Deserialize the compact-Thrift `MetaSet` written by `METASET`.
@@ -634,6 +660,19 @@ impl Writer {
     }
 }
 
+/// The compact-Thrift payload stored inside a secure script.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecureScriptPayload {
+    /// Field 1, the creation time in milliseconds since the epoch.
+    pub timestamp: i64,
+    /// Field 2, the logical key supplied to `SECUREKEY`.
+    pub key: String,
+    /// Field 3, the UTF-8 source, or its GZIP representation when `compressed` is true.
+    pub script: Vec<u8>,
+    /// Field 4, whether `script` is GZIP-compressed.
+    pub compressed: bool,
+}
+
 /// The `MetaSet` Thrift structure: the series a `METASET` selects and the window in which they
 /// may be read. Only `expiry`, `token` and `metadatas` are always set.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -650,6 +689,17 @@ pub struct MetaSet {
     pub notbefore: Option<i64>,
     /// Field 6, the latest timestamp a read may reach.
     pub notafter: Option<i64>,
+}
+
+/// `TSerializer.serialize` of a secure-script payload.
+pub fn serialize_secure_script(payload: &SecureScriptPayload) -> Vec<u8> {
+    let mut writer = Writer::default();
+    writer.i64_field(1, payload.timestamp);
+    writer.binary_field(2, payload.key.as_bytes());
+    writer.binary_field(3, &payload.script);
+    writer.field(if payload.compressed { 1 } else { 2 }, 4);
+    writer.out.push(STOP);
+    writer.out
 }
 
 /// `TSerializer.serialize` of a `MetaSet`.

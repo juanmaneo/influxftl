@@ -183,9 +183,19 @@ The binary reads these optional settings once at startup and installs them on ev
   sensitive: do not hardcode or log them, and restrict access to the process environment.
 
 The JSON variables must contain objects with string values (except `INFLUXFTL_CAPADD_TOKENS`,
-whose values are objects of `.cap:` string attributes). The binary does not install a secure-script
-codec: `SECURE`, `UNSECURE` and `EVALSECURE` remain unavailable because the project has no verified
-Warp 10-interoperable Thrift/GZIP/AES implementation.
+whose values are objects of `.cap:` string attributes). To enable Warp 10-compatible secure scripts,
+set `warp.aes.securescripts` in `INFLUXFTL_CONFIG` to `hex:` followed by 32, 48 or 64 hex digits, or
+`base64:` followed by a base64-encoded 16, 24 or 32-byte AES key. For example:
+
+```sh
+# Replace the placeholder with a valid AES key; never commit real key material.
+INFLUXFTL_CONFIG='{"warp.aes.securescripts":"hex:<32, 48 or 64 hex digits>"}'
+```
+
+The configured AES key wraps secure-script payloads; the logical key set by `SECUREKEY` is stored
+inside each encrypted payload and is checked by `UNSECURE`. Keep real AES keys out of source control
+and command-line arguments; provide them through the environment or a secret manager that injects
+environment variables. Without this property, `SECURE`, `UNSECURE` and `EVALSECURE` remain disabled.
 
 Embedding the engine:
 

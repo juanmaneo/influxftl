@@ -13,6 +13,7 @@ use influxftl::host::{
     CAPABILITIES_VARIABLE, CAPADD_TOKENS_VARIABLE, CONFIG_VARIABLE, METASETS_KEY_VARIABLE,
 };
 use influxftl::{HostConfig, HostConfigError};
+use warpscript::secure_script::AES_SECURE_SCRIPTS_PROPERTY;
 
 const METASETS_TEST_VECTOR: &str = "hex:000102030405060708090a0b0c0d0e0f";
 
@@ -184,6 +185,89 @@ fn host_config_reports_typed_validation_errors() {
         invalid_attribute.to_string(),
         "INFLUXFTL_CAPADD_TOKENS attributes must have a non-empty .cap: name (got \"limits\")"
     );
+}
+
+#[test]
+fn secure_script_key_configuration_is_validated() {
+    let valid_config =
+        format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
+    let host_config = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from(&valid_config))
+    })
+    .expect("a valid secure-script key should configure the host codec");
+    let host_debug = format!("{host_config:?}");
+    assert!(
+        host_debug.contains("secure_script_codec_configured: true"),
+        "debug output should report that a codec is installed"
+    );
+    assert!(
+        !host_debug.contains("000102030405060708090a0b0c0d0e0f"),
+        "debug output must not expose secure-script AES key material"
+    );
+
+    let invalid_config = format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:01"}}"#);
+    let error = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from(&invalid_config))
+    })
+    .expect_err("an AES key with an invalid length should be rejected");
+    assert!(
+        matches!(&error, HostConfigError::InvalidSecureScriptKey(_)),
+        "invalid secure-script key configuration should retain its typed cause"
+    );
+    assert_eq!(
+        error.to_string(),
+        "warp.aes.securescripts is invalid: secure-script AES key must be 128, 192 or 256 bits (got 1 bytes)"
+    );
+    assert!(error.source().is_some());
+}
+
+#[test]
+fn secure_script_codec_reaches_cli_and_http_stacks() -> Result<(), Box<dyn Error>> {
+    let config =
+        format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
+    let script = "'logical' SECUREKEY '4 5 +' SECURE EVALSECURE";
+    let cli_result = binary()
+        .env(CONFIG_VARIABLE, &config)
+        .args(["eval", script])
+        .output()?;
+    assert!(
+        cli_result.status.success(),
+        "SECURE and EVALSECURE should work in the configured CLI: {}",
+        String::from_utf8_lossy(&cli_result.stderr)
+    );
+    assert_eq!(cli_result.stdout, b"[9]\n");
+
+    let address = format!("127.0.0.1:{}", free_port()?);
+    let mut server = RunningServer {
+        child: binary()
+            .env(CONFIG_VARIABLE, &config)
+            .arg("serve")
+            .args(["--listen", &address])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?,
+        stopped: false,
+    };
+    let server_stdout = server.child.stdout.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "the server stdout was not piped")
+    })?;
+    let mut announcement = String::new();
+    BufReader::new(server_stdout).read_line(&mut announcement)?;
+    assert!(announcement.contains(&address), "{announcement}");
+
+    let mut client = TcpStream::connect(&address)?;
+    write!(
+        client,
+        "POST /api/v0/exec HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n{script}",
+        script.len()
+    )?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+    server.stop()?;
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\n[9]"), "{response}");
+    Ok(())
 }
 
 #[cfg(unix)]

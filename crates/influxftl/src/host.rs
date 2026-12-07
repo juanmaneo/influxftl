@@ -9,7 +9,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use warpscript::stack::{CAPABILITIES_PREFIX, Stack, TokenResolver};
+use warpscript::secure_script::{
+    AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
+};
+use warpscript::stack::{CAPABILITIES_PREFIX, SecureCodec, Stack, TokenResolver};
 
 /// JSON object of initial capability names and their string values.
 pub const CAPABILITIES_VARIABLE: &str = "INFLUXFTL_CAPABILITIES";
@@ -22,6 +25,7 @@ pub const METASETS_KEY_VARIABLE: &str = "INFLUXFTL_METASETS_KEY";
 
 /// A host stack configuration setting could not be read or validated.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum HostConfigError {
     /// A setting contained bytes that are not valid UTF-8.
     #[error("{name} is not UTF-8")]
@@ -56,16 +60,21 @@ pub enum HostConfigError {
         /// The token attribute that did not have the required form.
         attribute: String,
     },
+    /// The secure-script AES key is malformed or has an unsupported length.
+    #[error("warp.aes.securescripts is invalid: {0}")]
+    InvalidSecureScriptKey(#[source] SecureScriptKeyError),
 }
 
 /// Stack settings supplied by the process host.
 ///
 /// Capabilities and configuration values are copied to every new script stack. The token map is
-/// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens.
+/// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens. When
+/// `warp.aes.securescripts` is configured, its validated codec is shared by the stacks.
 #[derive(Clone, Default)]
 pub struct HostConfig {
     capabilities: IndexMap<String, String>,
     properties: IndexMap<String, String>,
+    secure_codec: Option<Arc<WarpSecureCodec>>,
     token_attributes: Arc<BTreeMap<String, IndexMap<String, String>>>,
 }
 
@@ -75,6 +84,10 @@ impl fmt::Debug for HostConfig {
             .debug_struct("HostConfig")
             .field("capabilities_count", &self.capabilities.len())
             .field("properties_count", &self.properties.len())
+            .field(
+                "secure_script_codec_configured",
+                &self.secure_codec.is_some(),
+            )
             .field("configured_tokens_count", &self.token_attributes.len())
             .finish()
     }
@@ -84,12 +97,15 @@ impl HostConfig {
     /// Read stack configuration from an environment-style lookup.
     ///
     /// The JSON variables must be objects whose values are strings. The dedicated metaset-key
-    /// variable overrides `warp.aes.metasets` in [`CONFIG_VARIABLE`].
+    /// variable overrides `warp.aes.metasets` in [`CONFIG_VARIABLE`]. When
+    /// `warp.aes.securescripts` is present in [`CONFIG_VARIABLE`], its `hex:` or `base64:` AES key
+    /// is validated and a secure-script codec is installed on each stack.
     ///
     /// # Errors
     ///
-    /// A non-UTF-8 variable, malformed JSON, or a token entry with an empty token or an
-    /// attribute that is not a `.cap:` name with a non-empty capability name.
+    /// A non-UTF-8 variable, malformed JSON, malformed secure-script AES key, or a token entry
+    /// with an empty token or an attribute that is not a `.cap:` name with a non-empty capability
+    /// name.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, HostConfigError> {
         let capabilities = string_map(lookup, CAPABILITIES_VARIABLE)?;
         let mut properties = string_map(lookup, CONFIG_VARIABLE)?;
@@ -97,10 +113,19 @@ impl HostConfig {
         if let Some(metasets_key_value) = metasets_key {
             properties.insert("warp.aes.metasets".to_owned(), metasets_key_value);
         }
+        let secure_codec = match properties.get(AES_SECURE_SCRIPTS_PROPERTY) {
+            Some(configured_key) => {
+                let codec = WarpSecureCodec::from_config_value(configured_key)
+                    .map_err(HostConfigError::InvalidSecureScriptKey)?;
+                Some(Arc::new(codec))
+            }
+            None => None,
+        };
         let token_attributes = token_map(lookup)?;
         Ok(Self {
             capabilities,
             properties,
+            secure_codec,
             token_attributes: Arc::new(token_attributes),
         })
     }
@@ -109,6 +134,11 @@ impl HostConfig {
     pub(crate) fn install(&self, stack: &mut Stack) {
         stack.set_config(self.properties.clone());
         stack.capabilities_mut().extend(self.capabilities.clone());
+        stack.set_secure_codec(
+            self.secure_codec
+                .as_ref()
+                .map(|codec| Rc::new(SharedSecureCodec(Arc::clone(codec))) as Rc<dyn SecureCodec>),
+        );
         stack.set_token_resolver(Some(Rc::new(ConfiguredTokenResolver {
             token_attributes: Arc::clone(&self.token_attributes),
         })));
@@ -117,6 +147,18 @@ impl HostConfig {
 
 struct ConfiguredTokenResolver {
     token_attributes: Arc<BTreeMap<String, IndexMap<String, String>>>,
+}
+
+struct SharedSecureCodec(Arc<WarpSecureCodec>);
+
+impl SecureCodec for SharedSecureCodec {
+    fn secure(&self, key: &str, script: &str) -> warpscript::Result<String> {
+        self.0.secure(key, script)
+    }
+
+    fn unsecure(&self, encoded: &str) -> warpscript::Result<warpscript::stack::SecureScript> {
+        self.0.unsecure(encoded)
+    }
 }
 
 impl TokenResolver for ConfiguredTokenResolver {

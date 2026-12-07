@@ -78,6 +78,7 @@ pub mod position;
 pub mod processing;
 pub mod rsa;
 pub mod sax;
+pub mod secure_script;
 pub mod selector;
 pub mod snapshot;
 pub mod ssss;
