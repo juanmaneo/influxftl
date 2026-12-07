@@ -241,6 +241,18 @@ fn pieces() {
                 r"[[-65536,-65536,-65536,-65536,-65536,-1,-1,-1,-65536,-1,-1,-1,-65536,-1,-1,-1],null]",
             ),
         ),
+        (
+            r#"@G '<svg width="4" height="4"><rect width="4" height="4" fill="white" style="fill:red"/></svg>' PloadShape 0 0 Pshape Ppixels"#,
+            Ok(
+                r"[[-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536,-65536],null]",
+            ),
+        ),
+        (
+            r#"@G '<svg width="4" height="4"><g fill="black" style="fill:white"><rect width="2" height="4"/><rect x="2" width="2" height="4" style="fill:blue"/></g></svg>' PloadShape 0 0 Pshape Ppixels"#,
+            Ok(
+                r"[[-1,-1,-16776961,-16776961,-1,-1,-16776961,-16776961,-1,-1,-16776961,-16776961,-1,-1,-16776961,-16776961],null]",
+            ),
+        ),
     ]);
 }
 
@@ -276,6 +288,10 @@ fn load_errors() {
         ),
         (
             r"@G @BADCOLOUR PloadShape 0 0 Pshape Ppixels",
+            Err(r"PloadShape caught an exception while loading SVG."),
+        ),
+        (
+            r#"@G '<svg width="4" height="4"><rect width="4" height="4" style="fill"/></svg>' PloadShape"#,
             Err(r"PloadShape caught an exception while loading SVG."),
         ),
         (

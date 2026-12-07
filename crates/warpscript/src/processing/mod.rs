@@ -26,6 +26,7 @@ pub mod raster;
 pub mod recording;
 pub mod shape;
 pub mod svg;
+mod svg_colors;
 pub mod text;
 
 use std::rc::Rc;

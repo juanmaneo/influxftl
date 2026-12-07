@@ -1,12 +1,12 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 
 //! SVG, read as `loadShape` reads a shape file: the `svg` root, its groups, the basic shapes
-//! (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`) and paths. The fill and the stroke
-//! of each piece come from its `fill`, `stroke` and `stroke-width` attributes, inherited from the
-//! groups around it, with SVG's defaults: a black fill and no stroke.
+//! (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`) and paths. Each piece gets its
+//! `fill`, `stroke` and `stroke-width` from presentation attributes or inline `style` declarations,
+//! inherited from the groups around it, with SVG's defaults: a black fill and no stroke.
 //!
-//! What is not read is not drawn: other elements, transforms, `style` attributes and gradients
-//! are ignored (see `DIVERGENCES.md`).
+//! What is not read is not drawn: other elements, transforms and gradients are ignored (see
+//! `DIVERGENCES.md`).
 
 use super::curve::bezier_steps;
 use super::draw::Outline;
@@ -53,7 +53,7 @@ pub enum SvgError {
         #[source]
         cause: std::num::ParseFloatError,
     },
-    /// A colour that is neither `none`, `black`, `white` nor a hexadecimal colour.
+    /// A colour that is neither `none`, a named SVG colour nor a hexadecimal colour.
     #[error("{attribute} is not a colour: {text:?}")]
     Colour {
         /// The attribute read.
@@ -319,21 +319,24 @@ fn optional(element: &Element, attribute: &'static str) -> Result<f32> {
     }
 }
 
-/// A colour: `none` is no paint, otherwise `black`, `white` or a hexadecimal `#rgb` or `#rrggbb`,
-/// opaque. The result is ARGB.
+/// A colour: `none` is no paint; named SVG colours and hexadecimal `#rgb` or `#rrggbb` are
+/// opaque. `transparent` is fully transparent. The result is ARGB.
 fn colour(attribute: &'static str, text: &str) -> Result<Option<u32>> {
-    let text = text.trim();
-    let rgb = match text {
-        "none" => return Ok(None),
-        "black" => 0x00_0000,
-        "white" => 0xFF_FFFF,
-        _ => hex_colour(text).ok_or_else(|| {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Ok(Some(0));
+    }
+    let rgb = hex_colour(trimmed)
+        .or_else(|| super::svg_colors::rgb(trimmed))
+        .ok_or_else(|| {
             failure(SvgError::Colour {
                 attribute,
-                text: text.to_owned(),
+                text: trimmed.to_owned(),
             })
-        })?,
-    };
+        })?;
     Ok(Some(0xFF00_0000 | rgb))
 }
 
@@ -371,7 +374,8 @@ impl Default for Presentation {
     }
 }
 
-/// The paint of an element: what its attributes set, over what it inherits.
+/// The paint of an element: presentation attributes first, then inline declarations, over what it
+/// inherits.
 fn presentation(element: &Element, inherited: Presentation) -> Result<Presentation> {
     let mut paint = inherited;
     if let Some(text) = element.attribute("fill") {
@@ -383,7 +387,61 @@ fn presentation(element: &Element, inherited: Presentation) -> Result<Presentati
     if let Some(text) = element.attribute("stroke-width") {
         paint.stroke_weight = length("stroke-width", text)?;
     }
+    if let Some(style) = element.attribute("style") {
+        inline_style(style, &mut paint)?;
+    }
     Ok(paint)
+}
+
+/// Apply the paint declarations in an element's inline style.
+fn inline_style(style: &str, paint: &mut Presentation) -> Result<()> {
+    for declaration in style
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let (property_text, value_text) = declaration.split_once(':').ok_or_else(|| {
+            failure(SvgError::Malformed {
+                attribute: "style",
+                reason: "a declaration has no colon",
+            })
+        })?;
+        let property = property_text.trim();
+        let value = value_text.trim();
+        if property.eq_ignore_ascii_case("fill") {
+            paint.fill = inline_colour(value);
+        } else if property.eq_ignore_ascii_case("stroke") {
+            paint.stroke = inline_colour(value);
+        } else if property.eq_ignore_ascii_case("stroke-width") {
+            paint.stroke_weight = inline_stroke_width(value);
+        }
+    }
+    Ok(())
+}
+
+/// A style colour; unsupported values become opaque black as in Warp 10's SVG reader.
+fn inline_colour(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Some(0);
+    }
+    let rgb = hex_colour(trimmed)
+        .or_else(|| super::svg_colors::rgb(trimmed))
+        .unwrap_or(0);
+    Some(0xFF00_0000 | rgb)
+}
+
+/// Read a style width; invalid values disable the stroke, as Warp 10's SVG reader does.
+fn inline_stroke_width(text: &str) -> f32 {
+    let trimmed = text.trim();
+    let value = trimmed.strip_suffix("px").unwrap_or(trimmed);
+    match value.parse::<f32>() {
+        Ok(width) if width.is_finite() => width,
+        _ => 0.0,
+    }
 }
 
 /// A piece of the shape with the paint of the element it comes from.

@@ -1547,12 +1547,14 @@ oracle; the points below differ from Warp 10, or are not checked on the oracle.
   with `Pdecode cannot read the image`.
 - **Codecs.** `Pencode` writes PNG or JPEG bytes that are not Java's: the compressor and the JPEG
   tables differ, so an encoding is compared with Warp 10 by what it decodes to, not by its bytes.
-- **SVG.** `loadShape` reads the `svg` root, its groups, the basic shapes and all path commands of a
-  document through the port's own reader. Curves, including elliptical arcs, are flattened to line
-  segments at a fixed resolution, so exact point parity is not claimed. Transforms, `style`
-  attributes and gradients are not read, so a shape that uses them is drawn without them.
-  A malformed document (an unclosed construct, a missing or unpaired number, a command with too
-  few numbers, a second root) is refused. These malformed cases are not compared on the oracle.
+- **SVG.** `loadShape` reads the `svg` root, its groups, the basic shapes, all path commands and
+  inline `fill`, `stroke` and `stroke-width` style declarations through the port's own reader.
+  Presentation attributes and inline styles inherit through groups, with inline styles taking
+  precedence. Curves, including elliptical arcs, are flattened to line segments at a fixed
+  resolution, so exact point parity is not claimed. Transforms and gradients are not read, so a
+  shape that uses them is drawn without them. A malformed document (an unclosed construct, a
+  missing or unpaired number, a command with too few numbers, a second root) is refused. These
+  malformed cases are not compared on the oracle.
 - **`CORNERS` placement overflow.** See section 5.4: Warp 10 draws nothing for a `CORNERS` image
   whose corners overflow a float, and the port refuses it.
 

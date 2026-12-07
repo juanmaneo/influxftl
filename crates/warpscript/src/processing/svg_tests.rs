@@ -280,12 +280,62 @@ fn an_element_without_paint_is_filled_black_and_not_stroked() {
 }
 
 #[test]
+fn named_colours_and_transparent_are_read() {
+    let piece = piece_of(r#"<rect width="1" height="1" fill="ReD" stroke="RebeccaPurple"/>"#);
+    assert_eq!(piece.fill, Some(0xFFFF_0000));
+    assert_eq!(piece.stroke, Some(0xFF66_3399));
+    let transparent = piece_of(r#"<rect width="1" height="1" fill="transparent"/>"#);
+    assert_eq!(transparent.fill, Some(0));
+}
+
+#[test]
+fn inline_styles_override_attributes_and_inherit_through_groups() {
+    let pieces = read(
+        r#"<svg width="1" height="1"><g fill="white" stroke="red" stroke-width="1" style="fill:green; stroke:blue; stroke-width:2">
+<rect width="1" height="1" fill="yellow" style="fill:ReD; stroke-width:3"/>
+<rect width="1" height="1"/>
+</g></svg>"#,
+    )
+    .pieces;
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(
+        (pieces[0].fill, pieces[0].stroke, pieces[0].stroke_weight),
+        (Some(0xFFFF_0000), Some(0xFF00_00FF), 3.0)
+    );
+    assert_eq!(
+        (pieces[1].fill, pieces[1].stroke, pieces[1].stroke_weight),
+        (Some(0xFF00_8000), Some(0xFF00_00FF), 2.0)
+    );
+}
+
+#[test]
+fn inline_styles_ignore_unknown_properties_and_use_warp_fallbacks() {
+    let piece = piece_of(
+        r#"<rect width="1" height="1" fill="white" stroke="red" style="unknown: ignored; fill: invalid-color; stroke-width: thick"/>"#,
+    );
+    assert_eq!(piece.fill, Some(0xFF00_0000));
+    assert_eq!(piece.stroke, Some(0xFFFF_0000));
+    assert_eq!(piece.stroke_weight, 0.0);
+}
+
+#[test]
+fn inline_styles_without_a_colon_are_refused() {
+    assert_eq!(
+        refused(&rect_with(r#"style="fill""#)),
+        SvgError::Malformed {
+            attribute: "style",
+            reason: "a declaration has no colon",
+        }
+    );
+}
+
+#[test]
 fn a_colour_or_stroke_weight_that_is_not_valid_is_refused() {
     assert_eq!(
-        refused(&rect_with(r#"fill="red""#)),
+        refused(&rect_with(r#"fill="reddish""#)),
         SvgError::Colour {
             attribute: "fill",
-            text: "red".to_owned(),
+            text: "reddish".to_owned(),
         }
     );
     assert_eq!(
