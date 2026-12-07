@@ -489,9 +489,12 @@ rebuilds a specifier in them, e.g. `%-2$d`). The differences:
   lone surrogate.
 
 - **Counters** (`COUNTER`, `COUNTERVALUE`, `COUNTERDELTA`, `COUNTERSET`) are accepted by
-  `TOSTRING`, `STRINGFORMAT` and `->JSON` like Java `AtomicLong`s, but the arithmetic and
-  comparison operators do not treat them as numbers (Java would silently convert them to
-  doubles through `Number.doubleValue()`).
+  `TOSTRING`, `STRINGFORMAT` and `->JSON` like Java `AtomicLong`s. Scalar arithmetic, ordered
+  comparisons, and comparisons between a counter and another numeric value read it through
+  `Number.doubleValue()`, so mixed operations produce a `DOUBLE` and large values may lose
+  integer precision. Equality between two counters remains identity-based, and arithmetic does
+  not mutate a counter. Numeric functions that require a concrete `LONG`, `DOUBLE` or
+  `BIGDECIMAL` still require `COUNTERVALUE` to extract the current value.
 
 ## 16. `TEMPLATE`
 

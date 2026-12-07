@@ -99,21 +99,46 @@ fn numeric(
     match (op1, op2) {
         (Value::Long(a), Value::Long(b)) => Value::Long(on_long(*a, *b)),
         _ => {
-            let a = op1.as_f64().unwrap_or(f64::NAN);
-            let b = op2.as_f64().unwrap_or(f64::NAN);
+            let a = operator_number_as_f64(op1).unwrap_or(f64::NAN);
+            let b = operator_number_as_f64(op2).unwrap_or(f64::NAN);
             Value::Double(on_double(a, b))
         }
     }
+}
+
+/// Scalar arithmetic and comparisons accept `COUNTER` as Java `AtomicLong` does: through
+/// `Number.doubleValue()`. Keep this local to operators so other numeric APIs retain their
+/// existing accepted types.
+fn is_operator_number(value: &Value) -> bool {
+    value.is_number() || matches!(value, Value::Counter(_))
+}
+
+fn operator_number_as_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Counter(counter) => Some(counter.get() as f64),
+        _ => value.as_f64(),
+    }
+}
+
+fn has_counter(a: &Value, b: &Value) -> bool {
+    matches!(a, Value::Counter(_)) || matches!(b, Value::Counter(_))
 }
 
 fn add(stack: &mut Stack) -> Result<()> {
     let op2 = stack.pop()?;
     let op1 = stack.pop()?;
     let result = match (&op1, &op2) {
-        (a, b) if a.is_number() && b.is_number() && has_bd(a, b) => {
+        (a, b)
+            if is_operator_number(a)
+                && is_operator_number(b)
+                && has_bd(a, b)
+                && !has_counter(a, b) =>
+        {
             bd_value(to_big_decimal("+", a)?.add(&to_big_decimal("+", b)?))
         }
-        (a, b) if a.is_number() && b.is_number() => numeric(a, b, i64::wrapping_add, |x, y| x + y),
+        (a, b) if is_operator_number(a) && is_operator_number(b) => {
+            numeric(a, b, i64::wrapping_add, |x, y| x + y)
+        }
         (Value::String(a), Value::String(b)) => Value::from(format!("{a}{b}")),
         (Value::List(a), _) => {
             let mut list = a.borrow().clone();
@@ -171,7 +196,11 @@ const DIV_MSG: &str = "can only operate on numeric values, vectors and numeric G
 fn arithmetic(stack: &mut Stack, op: Arithmetic) -> Result<()> {
     let op2 = stack.pop()?;
     let op1 = stack.pop()?;
-    let result = if op1.is_number() && op2.is_number() && has_bd(&op1, &op2) {
+    let result = if is_operator_number(&op1)
+        && is_operator_number(&op2)
+        && has_bd(&op1, &op2)
+        && !has_counter(&op1, &op2)
+    {
         let (a, b) = (
             to_big_decimal(op.name, &op1)?,
             to_big_decimal(op.name, &op2)?,
@@ -183,12 +212,12 @@ fn arithmetic(stack: &mut Stack, op: Arithmetic) -> Result<()> {
         })
     } else if let Some(result) = matrix_arithmetic(op.name, &op1, &op2) {
         result?
-    } else if op1.is_number() && op2.is_number() {
+    } else if is_operator_number(&op1) && is_operator_number(&op2) {
         match (&op1, &op2) {
             (Value::Long(a), Value::Long(b)) => Value::Long((op.long)(*a, *b)?),
             _ => Value::Double((op.double)(
-                op1.as_f64().unwrap_or(f64::NAN),
-                op2.as_f64().unwrap_or(f64::NAN),
+                operator_number_as_f64(&op1).unwrap_or(f64::NAN),
+                operator_number_as_f64(&op2).unwrap_or(f64::NAN),
             )),
         }
     } else {
@@ -272,10 +301,10 @@ fn modulo(stack: &mut Stack) -> Result<()> {
     let op2 = stack.pop()?;
     let op1 = stack.pop()?;
     match (&op1, &op2) {
-        _ if !op1.is_number() || !op2.is_number() => {
+        _ if !is_operator_number(&op1) || !is_operator_number(&op2) => {
             Err(fail("%", "operates on numeric arguments."))
         }
-        (a, b) if has_bd(a, b) => {
+        (a, b) if has_bd(a, b) && !has_counter(a, b) => {
             let remainder = to_big_decimal("%", a)?.remainder(&to_big_decimal("%", b)?)?;
             stack.push(bd_value(remainder));
             Ok(())
@@ -291,15 +320,29 @@ fn modulo(stack: &mut Stack) -> Result<()> {
 /// `**` is a `NumericalBinaryFunction` built on `Math.pow`; the `LONG` form truncates the
 /// double result like Java's `(long)` cast.
 fn pow(stack: &mut Stack) -> Result<()> {
-    numerical::binary(
-        stack,
-        "**",
-        Binary::Both(
+    let op2 = stack.pop()?;
+    let op1 = stack.pop()?;
+    if is_operator_number(&op1) && is_operator_number(&op2) {
+        stack.push(numeric(
+            &op1,
+            &op2,
             |a, b| double_to_long(jmath::pow(a as f64, b as f64)),
             jmath::pow,
-        ),
-        false,
-    )
+        ));
+        Ok(())
+    } else {
+        stack.push(op1);
+        stack.push(op2);
+        numerical::binary(
+            stack,
+            "**",
+            Binary::Both(
+                |a, b| double_to_long(jmath::pow(a as f64, b as f64)),
+                jmath::pow,
+            ),
+            false,
+        )
+    }
 }
 
 fn inplace_add(stack: &mut Stack) -> Result<()> {
@@ -417,8 +460,18 @@ fn comparison(
         two_nan
     } else if nan1 || nan2 {
         one_nan
-    } else if op1.is_number() && op2.is_number() && has_bd(op1, op2) {
-        operator(eq_compare_bd(op1, op2)?)
+    } else if is_operator_number(op1) && is_operator_number(op2) && has_bd(op1, op2) {
+        if has_counter(op1, op2) {
+            let left = operator_number_as_f64(op1).unwrap_or(f64::NAN);
+            let right = operator_number_as_f64(op2).unwrap_or(f64::NAN);
+            operator(left.total_cmp(&right))
+        } else {
+            operator(eq_compare_bd(op1, op2)?)
+        }
+    } else if has_counter(op1, op2) && is_operator_number(op1) && is_operator_number(op2) {
+        let left = operator_number_as_f64(op1).unwrap_or(f64::NAN);
+        let right = operator_number_as_f64(op2).unwrap_or(f64::NAN);
+        operator(left.total_cmp(&right))
     } else if let Some(ordering) = compare_values(op1, op2) {
         operator(ordering)
     } else {
@@ -440,7 +493,8 @@ fn compared_by_eq(op1: &Value, op2: &Value) -> bool {
         (Value::Gts(_), other) | (other, Value::Gts(_)) => {
             scalar(other) || matches!(other, Value::Gts(_))
         }
-        _ => op1.is_number() && op2.is_number(),
+        (Value::Counter(_), Value::Counter(_)) => false,
+        _ => is_operator_number(op1) && is_operator_number(op2),
     }
 }
 

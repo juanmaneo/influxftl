@@ -1,5 +1,8 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use indexmap::IndexSet;
 
 use crate::functions::call;
@@ -101,6 +104,34 @@ fn subtraction_multiplication_division() {
         assert_fails(op, "Empty stack.");
         assert_fails(&format!("1 {op}"), "Empty stack.");
     }
+}
+
+#[test]
+fn counter_numeric_operators() {
+    assert_top("COUNTER 5 COUNTERSET 2 +", Value::Double(7.0));
+    assert_top("2 COUNTER 5 COUNTERSET -", Value::Double(-3.0));
+    assert_top("COUNTER 5 COUNTERSET 2 *", Value::Double(10.0));
+    assert_top("7 COUNTER 2 COUNTERSET /", Value::Double(3.5));
+    assert_top("7 COUNTER 2 COUNTERSET %", Value::Double(1.0));
+    assert_top("2 COUNTER 3 COUNTERSET **", Value::Double(8.0));
+
+    assert_top("COUNTER 3 COUNTERSET 4 <", true);
+    assert_top("COUNTER 4 COUNTERSET 3 >", true);
+    assert_top("COUNTER 3 COUNTERSET 3 <=", true);
+    assert_top("COUNTER 3 COUNTERSET 3 >=", true);
+    assert_top("COUNTER 3 COUNTERSET 3 ==", true);
+    assert_top("COUNTER 3 COUNTERSET 4 !=", true);
+    assert_top(
+        "COUNTER 9007199254740993 COUNTERSET 9007199254740992 ==",
+        true,
+    );
+
+    let counter = Rc::new(Cell::new(5));
+    assert_eq!(
+        apply("+", &[Value::Counter(Rc::clone(&counter)), long(2)]),
+        Value::Double(7.0)
+    );
+    assert_eq!(counter.get(), 5, "arithmetic must not mutate the counter");
 }
 
 #[test]
