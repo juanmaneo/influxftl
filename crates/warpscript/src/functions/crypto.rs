@@ -74,29 +74,7 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 /// domain byte `suffix` (`0x01` for Keccak, `0x06` for SHA-3) and `out_len` (at most `rate`)
 /// bytes of output: `KeccakDigest` / `SHA3Digest`.
 pub(crate) fn keccak_sponge(rate: usize, suffix: u8, out_len: usize, data: &[u8]) -> Vec<u8> {
-    let mut state = [0u64; 25];
-    let absorb = |state: &mut [u64; 25], block: &[u8]| {
-        for (lane, chunk) in state.iter_mut().zip(block.chunks(8)) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            *lane ^= u64::from_le_bytes(word);
-        }
-        keccak::Keccak::new().with_f1600(|f1600| f1600(state));
-    };
-    let (blocks, remainder) = data.split_at(data.len() - data.len() % rate);
-    for block in blocks.chunks(rate) {
-        absorb(&mut state, block);
-    }
-    let mut last = vec![0u8; rate];
-    last[..remainder.len()].copy_from_slice(remainder);
-    last[remainder.len()] ^= suffix;
-    last[rate - 1] ^= 0x80;
-    absorb(&mut state, &last);
-    state
-        .iter()
-        .flat_map(|lane| lane.to_le_bytes())
-        .take(out_len)
-        .collect()
+    crate::hash::keccak_sponge(rate, suffix, out_len, data)
 }
 
 /// `KeccakDigest(bits)`: rate `200 - bits / 4` bytes, `bits / 8` bytes of output.

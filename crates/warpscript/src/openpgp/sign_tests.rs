@@ -86,10 +86,7 @@ fn the_digests_are_known_by_name_in_any_case() {
     assert_eq!(digest_by_name("sha512"), Ok((10, Hash::Sha512)));
     assert_eq!(digest_by_name("MD5"), Ok((1, Hash::Md5)));
     assert_eq!(digest_by_name("RIPEMD160"), Ok((3, Hash::Ripemd160)));
-    assert_eq!(
-        digest_by_name("SHA3-256"),
-        Err(PgpError::UnportedDigest(12))
-    );
+    assert_eq!(digest_by_name("SHA3-256"), Ok((12, Hash::Sha3_256)));
     assert_eq!(
         digest_by_name("Nope"),
         Err(PgpError::UnknownDigest("nope".to_owned()))
@@ -100,7 +97,7 @@ fn the_digests_are_known_by_name_in_any_case() {
 fn the_digests_are_known_by_their_identifiers() {
     assert_eq!(hash_of_id(8), Ok(Hash::Sha256));
     assert_eq!(hash_of_id(11), Ok(Hash::Sha224));
-    assert_eq!(hash_of_id(12), Err(PgpError::UnportedDigest(12)));
+    assert_eq!(hash_of_id(12), Ok(Hash::Sha3_256));
 }
 
 #[test]
@@ -127,15 +124,15 @@ fn a_tampered_signature_does_not_verify() {
 }
 
 #[test]
-fn a_signature_of_another_version_is_unsupported() {
+fn a_signature_of_an_unsupported_version_is_rejected() {
     let key = alice_public();
     let mut body = oracle_detached();
     if let Some(version) = body.first_mut() {
-        *version = 3;
+        *version = 5;
     }
     assert_eq!(
         verify(&key, &body, b"hello"),
-        Err(PgpError::UnsupportedVersion(3))
+        Err(PgpError::UnsupportedVersion(5))
     );
 }
 
@@ -159,11 +156,11 @@ fn a_signature_with_an_unknown_digest_fails() {
     let key = alice_public();
     let mut body = oracle_detached();
     if let Some(digest) = body.get_mut(3) {
-        *digest = 12;
+        *digest = 140;
     }
     assert_eq!(
         verify(&key, &body, b"hello"),
-        Err(PgpError::UnportedDigest(12))
+        Err(PgpError::UnportedDigest(140))
     );
 }
 
@@ -315,12 +312,12 @@ fn a_public_key_packet_gives_its_numbers() {
 }
 
 #[test]
-fn a_public_key_packet_of_version_3_is_unsupported() {
+fn a_public_key_packet_of_an_unsupported_version_is_rejected() {
     let mut body = first_body(ALICE_PUBLIC);
     if let Some(version) = body.first_mut() {
-        *version = 3;
+        *version = 5;
     }
-    assert_eq!(public_rsa(&body), Err(PgpError::UnsupportedVersion(3)));
+    assert_eq!(public_rsa(&body), Err(PgpError::UnsupportedVersion(5)));
 }
 
 #[test]

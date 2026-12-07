@@ -3,10 +3,11 @@
 
 //! The decryption of OpenPGP messages under an RSA key, as BouncyCastle's `PGPEncryptedData`
 //! opens them: the session key packets, of which the first one of version 3 is used, then the
-//! data packet, whose content is a literal packet, possibly compressed.
+//! data packet, whose content is a literal packet, possibly compressed. Both legacy SED packets
+//! and version 1 SEIPD packets are read.
 //!
-//! The modification detection code of the data packet is not checked, as Warp 10 does not check
-//! it either: a message that is tampered with in its trailer still opens.
+//! The modification detection code of SEIPD packets is not checked, as Warp 10 does not check it
+//! either: a message that is tampered with in its trailer still opens. SED has no integrity check.
 
 use std::io::Read;
 
@@ -67,15 +68,19 @@ pub fn decrypt(message: &[u8], private: &RsaKey) -> Result<Vec<u8>, PgpError> {
     };
     let data = match tag {
         None => return Err(PgpError::UnexpectedNull),
-        Some(SEIPD) => reader.read()?.body,
-        Some(SED) => return Err(PgpError::UnsupportedPacket(SED)),
+        Some(SEIPD | SED) => reader.read()?.body,
         Some(_) => return Err(PgpError::NoEncryptedContent),
     };
     let Some(key) = keys.first() else {
         return Err(PgpError::NoSessionKey);
     };
     let (cipher, session_key) = open_session_key(key, private)?;
-    content(&open_data(&data, cipher, &session_key)?)
+    let plain = match tag {
+        Some(SEIPD) => open_data(&data, cipher, &session_key)?,
+        Some(SED) => open_legacy_data(&data, cipher, &session_key)?,
+        _ => return Err(PgpError::NoEncryptedContent),
+    };
+    content(&plain)
 }
 
 /// The cipher and the session key of a session key packet of version 3, after its version: the
@@ -116,7 +121,7 @@ fn session_key_of(info: &[u8]) -> Result<(Cipher, Vec<u8>), PgpError> {
     Ok((Cipher::from_id(id)?, key.to_vec()))
 }
 
-/// The plain data of a data packet, after its version: the cipher in CFB mode, whose random
+/// The plain data of a SEIPD packet, after its version: the cipher in CFB mode, whose random
 /// prefix is the block of the cipher and two bytes that repeat its last two.
 fn open_data(body: &[u8], cipher: Cipher, session_key: &[u8]) -> Result<Vec<u8>, PgpError> {
     let Some((&version, encrypted)) = body.split_first() else {
@@ -126,6 +131,18 @@ fn open_data(body: &[u8], cipher: Cipher, session_key: &[u8]) -> Result<Vec<u8>,
         return Err(PgpError::UnsupportedVersion(version));
     }
     let plain = cipher.crypt(session_key, encrypted, false)?;
+    strip_prefix(&plain, cipher)
+}
+
+/// The plain data of a legacy SED packet: ciphertext with the same zero-IV CFB mode and prefix,
+/// but without the SEIPD version octet.
+fn open_legacy_data(body: &[u8], cipher: Cipher, session_key: &[u8]) -> Result<Vec<u8>, PgpError> {
+    let plain = cipher.crypt(session_key, body, false)?;
+    strip_prefix(&plain, cipher)
+}
+
+/// The bytes after the block-size-plus-two random prefix in an encrypted data packet.
+fn strip_prefix(plain: &[u8], cipher: Cipher) -> Result<Vec<u8>, PgpError> {
     let prefix = cipher.block_len() + 2;
     plain
         .get(prefix..)

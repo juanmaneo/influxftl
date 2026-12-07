@@ -1379,12 +1379,13 @@ code of `rsa.rs`. Both functions take `detached` and `armor` as true by default.
   `_CONSOLE`, the `date` parameter, in Warp 10 time units and taken in seconds, 0 by default) and the signature
   packet. The armor header is `PGP SIGNATURE` for a detached signature and `PGP MESSAGE` for an
   inline one, with `Version: BCPG v@RELEASE_NAME@`, as Warp 10 writes it.
-- **Digests.** `MD2`, `MD5`, `SHA1`, `RIPEMD160`, `SHA224`, `SHA256`, `SHA384` and `SHA512`
-  (case-insensitive), as BouncyCastle names them. `SHA3-256` is refused as unported (the RSA
-  code has no SHA-3). The other names are refused with the message BouncyCastle gives, without
-  the `PGPSIGN` prefix, as on the oracle.
-- **Keys.** RSA (algorithms 1 and 3) of version 4 only. A secret key of version 4 is
-  unprotected or protected with the usage byte 254, the S2K type 3 (iterated and salted) and
+- **Digests.** `MD2`, `MD5`, `SHA1`, `RIPEMD160`, `SHA224`, `SHA256`, `SHA384`, `SHA512` and
+  `SHA3-256` (case-insensitive), as BouncyCastle names them. The port computes SHA3-256 with its
+  Keccak-f[1600] sponge; other names are refused with the message BouncyCastle gives, without the
+  `PGPSIGN` prefix, as on the oracle.
+- **Keys.** RSA (algorithms 1 and 3) of version 2, 3 or 4. Version 3 secret keys are supported
+  unprotected; a version 4 secret key is unprotected or protected with the usage byte 254, the
+  S2K type 3 (iterated and salted) and
   AES-128, AES-192 or AES-256 in CFB mode. The other algorithms, S2K types, ciphers and usage
   bytes are refused with typed errors. In particular EdDSA (algorithm 22) signs in Warp 10, but
   it is not ported yet, and its signatures are refused here.
@@ -1404,12 +1405,12 @@ code of `rsa.rs`. Both functions take `detached` and `armor` as true by default.
   number (`unable to map  to a hash id`, with an empty name) are the port's, not verified.
 - **Creation time.** A signature carries the current time as its creation time, so it is not
   byte-identical to the oracle's; verification of both is checked instead.
-- **Scope.** EdDSA (algorithm 22), version 3 keys and version 3 signatures are refused
-  (`UnsupportedAlgorithm` and `UnsupportedVersion`), and SHA3-256 is refused as unported
-  (`UnportedDigest(12)`). A version 3 key or signature makes the verification fail with
-  `encountered an error while verifying signature.`; a key too small for its signature block
-  makes the signing fail with `exception creating signature.`. Neither is checked against the
-  oracle yet.
+- **Scope.** EdDSA (algorithm 22) remains unported. RSA key packets of versions 2 through 4,
+  version 3 RSA signatures, and SHA3-256 signatures are now read, computed or verified as
+  applicable. Version 3 signature verification and SHA3-256 are covered by fixtures through the
+  public API; they have not been checked against
+  the Warp 10 oracle. A key too small for its signature block makes signing fail with `exception
+  creating signature.`; this is not checked against the oracle yet.
 
 ## 42. Symmetric encryption (`PGPENCRYPT`, `PGPDECRYPT`)
 
@@ -1485,9 +1486,10 @@ a flag that is not a BOOLEAN is false.
   nothing after it gives `unexpected packet in stream: null`, and an empty input gives a Java
   `NullPointerException`: the port gives `unexpected packet in stream: null` for both. A packet
   other than a SEIPD after the PKESKs (a signature, a marker, a compressed packet) gives `no
-  encrypted content found`. A legacy SED (tag 9) is not probed on the oracle and is refused
-  as an unsupported packet: the port does not decrypt it. A PKESK of an algorithm the port
-  does not know gives `cannot recognise cipher`.
+  encrypted content found`. Legacy SED (tag 9) has not been probed on the oracle. The port
+  decrypts it by applying the same zero-IV CFB mode and stripping its random prefix. SED has no
+  integrity check, and this behavior has not been checked against the Warp 10 oracle. A PKESK
+  with an algorithm unknown to the port gives `cannot recognise cipher`.
 - **Decryption failures.** A session key whose checksum does not match gives `key checksum
   failed`. A RSA block that does not decode gives `exception decrypting session info:` and the
   block error. The port's block messages are its own (`block truncated`, `no data in block`…);

@@ -2,7 +2,7 @@
 // Derived from Warp 10 (Copyright 2018-2026 SenX S.A.S., Apache-2.0), ported to Rust and modified.
 
 //! The signatures of OpenPGP for RSA keys, as BouncyCastle's `PGPSignatureGenerator` writes them
-//! and `PGPSignature.verify` checks them: version 4 signatures, and the one-pass signed messages
+//! and `PGPSignature.verify` checks them: version 3 and 4 signatures, and the one-pass signed messages
 //! that wrap a literal packet around the signed data.
 
 use num_bigint::{BigInt, BigUint};
@@ -24,10 +24,8 @@ const DIGESTS: &[(&str, u8, Hash)] = &[
     ("SHA256", 8, Hash::Sha256),
     ("SHA384", 9, Hash::Sha384),
     ("SHA512", 10, Hash::Sha512),
+    ("SHA3-256", 12, Hash::Sha3_256),
 ];
-
-/// The identifier of SHA3-256, which BouncyCastle names but the port does not compute.
-const SHA3_256: u8 = 12;
 
 /// The version of the signatures.
 const VERSION: u8 = 4;
@@ -63,9 +61,6 @@ const LITERAL_NAME: &[u8] = b"_CONSOLE";
 /// (`PGPUtil.getDigestIDForName`), or the failure of a name it does not know.
 pub fn digest_by_name(name: &str) -> Result<(u8, Hash), PgpError> {
     let upper = name.to_ascii_uppercase();
-    if upper == "SHA3-256" {
-        return Err(PgpError::UnportedDigest(SHA3_256));
-    }
     DIGESTS
         .iter()
         .find(|(known, _, _)| *known == upper)
@@ -144,11 +139,11 @@ pub fn read_inline(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), PgpError> {
     Ok((literal_content(&literal)?, signature))
 }
 
-/// Whether a version 4 signature body is the signature of some data under a public key. The
+/// Whether a version 3 or 4 signature body is the signature of some data under a public key. The
 /// two bytes of the digest that open the signature are compared first, as BouncyCastle does.
 pub fn verify(key: &RsaKey, body: &[u8], data: &[u8]) -> Result<bool, PgpError> {
     let signed = read_signature(body)?;
-    let message = message(data, &signed.header);
+    let message = signed_message(data, &signed.header);
     if left16(signed.hash, &message) != signed.left {
         return Ok(false);
     }
@@ -176,13 +171,21 @@ fn header(params: &SigningParams<'_>) -> Vec<u8> {
     header
 }
 
-/// The bytes that a signature covers: the data, then the header, then the trailer that repeats
-/// the version and the length of the header.
-fn message(data: &[u8], header: &[u8]) -> Vec<u8> {
+/// The bytes a signature covers: version 3 signs the data, type and creation time; version 4
+/// signs the data, header and trailer that repeats the version and header length.
+fn signed_message(data: &[u8], header: &SignatureHeader) -> Vec<u8> {
     let mut message = data.to_vec();
-    message.extend(header);
-    message.extend([VERSION, 0xFF]);
-    message.extend((header.len() as u32).to_be_bytes());
+    match header {
+        SignatureHeader::V3 { sig_type, created } => {
+            message.push(*sig_type);
+            message.extend(created);
+        }
+        SignatureHeader::V4(header) => {
+            message.extend(header);
+            message.extend([VERSION, 0xFF]);
+            message.extend((header.len() as u32).to_be_bytes());
+        }
+    }
     message
 }
 
@@ -197,7 +200,7 @@ fn left16(hash: Hash, message: &[u8]) -> Vec<u8> {
 /// prefix and the signature MPI.
 fn signature_body(params: &SigningParams<'_>, data: &[u8]) -> Result<Vec<u8>, PgpError> {
     let header = header(params);
-    let message = message(data, &header);
+    let message = signed_message(data, &SignatureHeader::V4(header.clone()));
     let key = Exponentiation::new(params.key)?;
     let signature = key.pkcs1(params.hash).sign(&message, &mut system_random)?;
     let mut body = header;
@@ -246,11 +249,10 @@ fn take_packet(reader: &mut PacketReader<'_>, tag: u8) -> Result<Vec<u8>, PgpErr
     }
 }
 
-/// A version 4 signature as it is read: the header that the signature covers, the digest and its
-/// prefix, and the signature MPI.
+/// The version-specific signed data and signature material.
 struct Signed {
-    /// The version, type, algorithm, digest and hashed area, as the signature covers them.
-    header: Vec<u8>,
+    /// The version-specific material that is covered by the signature.
+    header: SignatureHeader,
     /// The digest of the signature.
     hash: Hash,
     /// The first two bytes of the digest of the signed message.
@@ -259,27 +261,59 @@ struct Signed {
     signature: BigUint,
 }
 
-/// A version 4 signature read from its body. The signature packet's unhashed area is skipped.
+/// The material covered by a signature, by its packet version.
+enum SignatureHeader {
+    /// A version 3 signature hashes only its type and creation time after the data.
+    V3 { sig_type: u8, created: [u8; 4] },
+    /// A version 4 signature hashes its header and trailer after the data.
+    V4(Vec<u8>),
+}
+
+/// A version 3 or 4 signature read from its body. The version 4 unhashed area is skipped.
 fn read_signature(body: &[u8]) -> Result<Signed, PgpError> {
     let mut rest = body;
-    let version = take_byte(&mut rest)?;
-    if version != VERSION {
-        return Err(PgpError::UnsupportedVersion(version));
+    match take_byte(&mut rest)? {
+        3 => read_v3_signature(&mut rest),
+        VERSION => read_v4_signature(&mut rest),
+        version => Err(PgpError::UnsupportedVersion(version)),
     }
-    let class = take_byte(&mut rest)?;
-    let algorithm = take_byte(&mut rest)?;
-    let hash_id = take_byte(&mut rest)?;
-    let hashed_length: [u8; 2] = take_array(&mut rest)?;
-    let hashed = take_slice(&mut rest, usize::from(u16::from_be_bytes(hashed_length)))?;
-    let unhashed_length: [u8; 2] = take_array(&mut rest)?;
-    take_slice(&mut rest, usize::from(u16::from_be_bytes(unhashed_length)))?;
-    let left = take_slice(&mut rest, 2)?.to_vec();
-    let signature = read_big(&mut rest)?;
-    let mut header = vec![version, class, algorithm, hash_id];
+}
+
+/// A version 3 signature: five hashed octets (type and creation time), key ID, algorithms, digest
+/// prefix and signature MPI.
+fn read_v3_signature(rest: &mut &[u8]) -> Result<Signed, PgpError> {
+    take_byte(rest)?;
+    let sig_type = take_byte(rest)?;
+    let created = take_array::<4>(rest)?;
+    take_slice(rest, 8)?;
+    take_byte(rest)?;
+    let hash_id = take_byte(rest)?;
+    let left = take_slice(rest, 2)?.to_vec();
+    let signature = read_big(rest)?;
+    Ok(Signed {
+        header: SignatureHeader::V3 { sig_type, created },
+        hash: hash_of_id(hash_id)?,
+        left,
+        signature,
+    })
+}
+
+/// A version 4 signature: its header, digest prefix and signature MPI. The unhashed area is skipped.
+fn read_v4_signature(rest: &mut &[u8]) -> Result<Signed, PgpError> {
+    let class = take_byte(rest)?;
+    let algorithm = take_byte(rest)?;
+    let hash_id = take_byte(rest)?;
+    let hashed_length: [u8; 2] = take_array(rest)?;
+    let hashed = take_slice(rest, usize::from(u16::from_be_bytes(hashed_length)))?;
+    let unhashed_length: [u8; 2] = take_array(rest)?;
+    take_slice(rest, usize::from(u16::from_be_bytes(unhashed_length)))?;
+    let left = take_slice(rest, 2)?.to_vec();
+    let signature = read_big(rest)?;
+    let mut header = vec![VERSION, class, algorithm, hash_id];
     header.extend(hashed_length);
     header.extend(hashed);
     Ok(Signed {
-        header,
+        header: SignatureHeader::V4(header),
         hash: hash_of_id(hash_id)?,
         left,
         signature,

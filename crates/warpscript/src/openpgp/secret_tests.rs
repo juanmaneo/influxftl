@@ -222,13 +222,13 @@ fn a_string_to_key_the_port_does_not_derive_fails() {
 }
 
 #[test]
-fn a_hash_of_the_string_to_key_the_port_does_not_know_fails() {
+fn a_sha3_string_to_key_with_invalid_secret_material_fails_its_checksum() {
     let mut body = alice_public();
     body.extend([254, 7, 3, 12]);
     body.extend([0u8; 8 + 1 + 16 + 32]);
     assert_eq!(
         rsa_private_key(&body, PASSPHRASE),
-        Err(PgpError::UnportedDigest(12))
+        Err(PgpError::ChecksumMismatch)
     );
 }
 

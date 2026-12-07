@@ -104,11 +104,11 @@ impl PublicKey {
         Ok((key, rest, material))
     }
 
-    /// The modulus and the public exponent of an RSA key packet body of version 4, and the rest
-    /// of the body after the public part, where a secret part follows.
+    /// The modulus and the public exponent of an RSA key packet body of version 2, 3 or 4, and
+    /// the rest of the body after the public part, where a secret part follows it.
     pub fn rsa_numbers(body: &[u8]) -> Result<(BigUint, BigUint, &[u8]), PgpError> {
         let version = body.first().copied().ok_or(PgpError::PrematureEnd)?;
-        if version != 4 {
+        if !matches!(version, 2..=4) {
             return Err(PgpError::UnsupportedVersion(version));
         }
         let (key, rest, material) = Self::parse_material(body)?;

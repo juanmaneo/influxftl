@@ -83,6 +83,8 @@ pub enum Hash {
     Ripemd160,
     /// RIPEMD-256.
     Ripemd256,
+    /// SHA3-256.
+    Sha3_256,
 }
 
 impl Hash {
@@ -100,6 +102,7 @@ impl Hash {
             "RIPEMD128" | "RMD128" => Hash::Ripemd128,
             "RIPEMD160" | "RMD160" => Hash::Ripemd160,
             "RIPEMD256" | "RMD256" => Hash::Ripemd256,
+            "SHA3-256" => Hash::Sha3_256,
             _ => return None,
         })
     }
@@ -118,11 +121,12 @@ impl Hash {
             Hash::Ripemd128 => ripemd::Ripemd128::digest(data).to_vec(),
             Hash::Ripemd160 => ripemd::Ripemd160::digest(data).to_vec(),
             Hash::Ripemd256 => ripemd::Ripemd256::digest(data).to_vec(),
+            Hash::Sha3_256 => crate::hash::sha3_256(data),
         }
     }
 
-    /// The DER of a `DigestInfo` up to the digest: the sequence, the identifier of the digest
-    /// with its `NULL` parameters, and the header of the octet string.
+    /// The DER of a `DigestInfo` up to the digest: the sequence, the digest identifier and
+    /// parameters when present, and the header of the octet string.
     fn info_prefix(self) -> &'static [u8] {
         match self {
             Hash::Md2 => &[
@@ -168,6 +172,10 @@ impl Hash {
             Hash::Ripemd256 => &[
                 0x30, 0x2d, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x24, 0x03, 0x02, 0x03, 0x05, 0x00, 0x04,
                 0x20,
+            ],
+            Hash::Sha3_256 => &[
+                0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x08, 0x04, 0x20,
             ],
         }
     }
@@ -268,7 +276,9 @@ impl Scheme {
             .strip_suffix("WITHRSAENCRYPTION")
             .or_else(|| name.strip_suffix("WITHRSA"))
         {
-            return Hash::lookup(digest).map(Scheme::Pkcs1);
+            return Hash::lookup(digest)
+                .filter(|hash| *hash != Hash::Sha3_256)
+                .map(Scheme::Pkcs1);
         }
         let digest = name
             .strip_suffix("WITHRSAANDMGF1")
@@ -630,7 +640,7 @@ fn mgf1(hash: PssHash, seed: &[u8], length: usize) -> Vec<u8> {
 fn digest_info_matches(decoded: &[u8], hash: Hash, digest: &[u8]) -> bool {
     let prefix = hash.info_prefix();
     let expected = [prefix, digest].concat();
-    if decoded.len() == expected.len() {
+    if hash == Hash::Sha3_256 || decoded.len() == expected.len() {
         return decoded == expected;
     }
     // Without the `NULL` (`05 00`) that precedes the octet string, and the two lengths that

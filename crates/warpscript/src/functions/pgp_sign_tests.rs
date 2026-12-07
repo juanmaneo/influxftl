@@ -302,10 +302,6 @@ fn the_failures_of_pgpsign_are_those_of_warp_10() {
         "unable to extract private key.",
     );
     assert_fails(
-        &format!("'hello' {} PGPSIGN", sign_map("'digest' 'SHA3-256'")),
-        "unsupported digest algorithm: 12",
-    );
-    assert_fails(
         &format!("'hello' {} PGPSIGN", sign_map("'digest' 5")),
         "unable to map 5 to a hash id",
     );

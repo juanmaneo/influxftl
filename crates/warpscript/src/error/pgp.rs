@@ -77,8 +77,7 @@ pub enum PgpError {
     /// A digest name that BouncyCastle gives no identifier for, in lower case.
     #[error("unable to map {0} to a hash id")]
     UnknownDigest(String),
-    /// A digest of OpenPGP that the port does not compute (SHA3-256 and the identifiers it does
-    /// not know).
+    /// A digest identifier of OpenPGP that the port does not compute.
     #[error("unsupported digest algorithm: {0}")]
     UnportedDigest(u8),
     /// The protection of a secret key that the port does not read (only the usages 0 and 254).

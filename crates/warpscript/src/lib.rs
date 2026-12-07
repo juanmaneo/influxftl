@@ -59,6 +59,7 @@ pub mod geoshape;
 pub mod geoxp;
 pub mod gts;
 pub mod gtsparse;
+mod hash;
 pub mod hash_order_map;
 pub mod interpolation;
 #[cfg(test)]

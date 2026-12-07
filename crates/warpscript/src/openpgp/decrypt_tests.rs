@@ -462,7 +462,7 @@ fn messages_without_packets_or_session_keys_or_data_fail() {
     let symmetric = [good_key(), packet(SED, b"data")].concat();
     assert_eq!(
         failure(open(&symmetric), "the message"),
-        PgpError::UnsupportedPacket(SED)
+        PgpError::PrematureEnd
     );
     assert_eq!(failure(open(&[0x00]), "garbage"), PgpError::InvalidHeader);
     let garbage = [good_key(), vec![0x00]].concat();
