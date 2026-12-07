@@ -1554,9 +1554,13 @@ oracle; the points below differ from Warp 10, or are not checked on the oracle.
   resolution, so exact point parity is not claimed. SVG `matrix`, `translate`, `scale`, `rotate`
   (with or without a pivot), `skewX` and `skewY` transforms are composed through groups; stroke
   widths follow their geometric-mean scale because the renderer represents stroke width as a
-  scalar. Gradients are not read, so a shape that uses them is drawn without them. A malformed
-  document (an unclosed construct, a missing or unpaired number, a command with too few numbers, a
-  second root) is refused. These malformed cases are not compared on the oracle.
+  scalar. Linear gradients support object-bounding-box and user-space coordinates, gradient and
+  element transforms, alpha stops, and `pad`, `repeat` and `reflect` spread methods. Radial gradients
+  and gradient `href` inheritance are not supported; a radial-gradient fill is refused. Gradient
+  rasterisation samples pixel centres without anti-aliasing, so edge and colour rounding may differ
+  from Java2D. A malformed document (an unclosed construct, a missing or unpaired number, a command
+  with too few numbers, a second root) is refused. These malformed cases are not compared on the
+  oracle.
 - **`CORNERS` placement overflow.** See section 5.4: Warp 10 draws nothing for a `CORNERS` image
   whose corners overflow a float, and the port refuses it.
 

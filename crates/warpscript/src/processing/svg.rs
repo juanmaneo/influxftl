@@ -5,7 +5,10 @@
 //! `fill`, `stroke` and `stroke-width` from presentation attributes or inline `style` declarations,
 //! inherited from the groups around it, with SVG's defaults: a black fill and no stroke.
 //!
-//! SVG affine transforms are applied through groups; gradients are ignored (see `DIVERGENCES.md`).
+//! SVG affine transforms are applied through groups. Linear gradients are sampled per pixel;
+//! radial gradients are not yet supported (see `DIVERGENCES.md`).
+
+use std::collections::HashMap;
 
 use super::curve::bezier_steps;
 use super::draw::Outline;
@@ -14,7 +17,7 @@ use super::geometry::Transform;
 use super::path::Subpath;
 use super::primitive;
 use super::recording::two_thirds_toward;
-use super::shape::{Piece, Shape, map_outline};
+use super::shape::{Fill, GradientStop, LinearGradient, Piece, Shape, SpreadMethod, map_outline};
 use crate::error::processing::ProcessingError;
 use crate::error::{Error, Result};
 
@@ -53,6 +56,12 @@ pub enum SvgError {
         #[source]
         cause: std::num::ParseFloatError,
     },
+    /// A fill references an SVG gradient that is not defined in the document.
+    #[error("SVG gradient {id:?} does not exist")]
+    MissingGradient {
+        /// The referenced gradient identifier.
+        id: String,
+    },
     /// A colour that is neither `none`, a named SVG colour nor a hexadecimal colour.
     #[error("{attribute} is not a colour: {text:?}")]
     Colour {
@@ -84,11 +93,18 @@ pub fn parse(text: &str) -> Result<Shape> {
         return Err(failure(SvgError::NotSvg { found: root.name }));
     }
     let (width, height, view) = size(&root)?;
+    let gradient_viewport = match view {
+        Some([min_x, min_y, view_width, view_height]) => [min_x, min_y, view_width, view_height],
+        None => [0.0, 0.0, width, height],
+    };
+    let gradients = gradient_definitions(&root)?;
     let mut pieces = Vec::new();
     collect(
         &root,
         Presentation::default(),
         Transform::identity(),
+        &gradients,
+        gradient_viewport,
         &mut pieces,
     )?;
     if let Some([min_x, min_y, view_width, view_height]) = view {
@@ -97,6 +113,10 @@ pub fn parse(text: &str) -> Result<Shape> {
         let view_transform = Transform::scale(scale.0, scale.1, 1.0);
         for piece in &mut pieces {
             piece.outline = map_outline(&piece.outline, scale, origin)?;
+            if let Some(Fill::LinearGradient(gradient)) = &mut piece.fill {
+                gradient.start = map_view_point(gradient.start, scale, origin)?;
+                gradient.end = map_view_point(gradient.end, scale, origin)?;
+            }
             if piece.stroke.is_some() {
                 piece.stroke_weight = finite(piece.stroke_weight * view_transform.plane_scale()?)?;
             }
@@ -312,6 +332,225 @@ fn numbers(attribute: &'static str, text: &str) -> Result<Vec<f32>> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GradientCoordinate {
+    value: f32,
+    percentage: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GradientUnits {
+    ObjectBoundingBox,
+    UserSpaceOnUse,
+}
+
+#[derive(Clone, Debug)]
+struct LinearGradientDefinition {
+    x1: GradientCoordinate,
+    y1: GradientCoordinate,
+    x2: GradientCoordinate,
+    y2: GradientCoordinate,
+    units: GradientUnits,
+    transform: Transform,
+    stops: Vec<GradientStop>,
+    spread: SpreadMethod,
+}
+
+#[derive(Clone, Debug)]
+enum GradientDefinition {
+    Linear(LinearGradientDefinition),
+    Unsupported,
+}
+
+/// The gradient definitions indexed by their SVG `id` attributes.
+fn gradient_definitions(root: &Element) -> Result<HashMap<String, GradientDefinition>> {
+    let mut definitions = HashMap::new();
+    collect_gradient_definitions(root, &mut definitions)?;
+    Ok(definitions)
+}
+
+/// Read gradient elements anywhere in the document tree.
+fn collect_gradient_definitions(
+    element: &Element,
+    definitions: &mut HashMap<String, GradientDefinition>,
+) -> Result<()> {
+    if let Some(id) = element.attribute("id") {
+        let definition = match element.name.as_str() {
+            "linearGradient" => Some(GradientDefinition::Linear(linear_gradient_definition(
+                element,
+            )?)),
+            "radialGradient" => Some(GradientDefinition::Unsupported),
+            _ => None,
+        };
+        if let Some(definition) = definition {
+            definitions.entry(id.to_owned()).or_insert(definition);
+        }
+    }
+    for child in &element.children {
+        collect_gradient_definitions(child, definitions)?;
+    }
+    Ok(())
+}
+
+/// The linear gradient attributes and its stops.
+fn linear_gradient_definition(element: &Element) -> Result<LinearGradientDefinition> {
+    let units = match element
+        .attribute("gradientUnits")
+        .unwrap_or("objectBoundingBox")
+    {
+        "objectBoundingBox" => GradientUnits::ObjectBoundingBox,
+        "userSpaceOnUse" => GradientUnits::UserSpaceOnUse,
+        _ => {
+            return Err(failure(SvgError::Malformed {
+                attribute: "gradientUnits",
+                reason: "the gradient units are not supported",
+            }));
+        }
+    };
+    let transform = match element.attribute("gradientTransform") {
+        Some(text) => parse_transform_list(text)?,
+        None => Transform::identity(),
+    };
+    let spread = match element.attribute("spreadMethod").unwrap_or("pad") {
+        "pad" => SpreadMethod::Pad,
+        "repeat" => SpreadMethod::Repeat,
+        "reflect" => SpreadMethod::Reflect,
+        _ => {
+            return Err(failure(SvgError::Malformed {
+                attribute: "spreadMethod",
+                reason: "the spread method is not supported",
+            }));
+        }
+    };
+    let x1 = gradient_coordinate(
+        element,
+        "x1",
+        GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+    )?;
+    let y1 = gradient_coordinate(
+        element,
+        "y1",
+        GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+    )?;
+    let x2 = gradient_coordinate(
+        element,
+        "x2",
+        GradientCoordinate {
+            value: 1.0,
+            percentage: true,
+        },
+    )?;
+    let y2 = gradient_coordinate(
+        element,
+        "y2",
+        GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+    )?;
+    let stops = gradient_stops(element)?;
+    Ok(LinearGradientDefinition {
+        x1,
+        y1,
+        x2,
+        y2,
+        units,
+        transform,
+        stops,
+        spread,
+    })
+}
+
+/// Read one optional gradient coordinate, preserving whether it was written as a percentage.
+fn gradient_coordinate(
+    element: &Element,
+    attribute: &'static str,
+    default: GradientCoordinate,
+) -> Result<GradientCoordinate> {
+    match element.attribute(attribute) {
+        Some(text) => {
+            let trimmed = text.trim();
+            if let Some(percent) = trimmed.strip_suffix('%') {
+                Ok(GradientCoordinate {
+                    value: finite(number(attribute, percent)? / 100.0)?,
+                    percentage: true,
+                })
+            } else {
+                let value = trimmed.strip_suffix("px").unwrap_or(trimmed);
+                Ok(GradientCoordinate {
+                    value: number(attribute, value)?,
+                    percentage: false,
+                })
+            }
+        }
+        None => Ok(default),
+    }
+}
+
+/// Read and order the color stops of a gradient.
+fn gradient_stops(element: &Element) -> Result<Vec<GradientStop>> {
+    let mut stops = Vec::new();
+    let mut previous_offset = 0.0_f32;
+    for child in &element.children {
+        if child.name != "stop" {
+            continue;
+        }
+        let offset = match child.attribute("offset") {
+            Some(text) => gradient_fraction("offset", text)?,
+            None => 0.0,
+        };
+        let mut color_text = child.attribute("stop-color").unwrap_or("black");
+        let mut opacity_text = child.attribute("stop-opacity").unwrap_or("1");
+        if let Some(style) = child.attribute("style") {
+            for declaration in style
+                .split(';')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+            {
+                let (property_text, value_text) = declaration.split_once(':').ok_or_else(|| {
+                    failure(SvgError::Malformed {
+                        attribute: "style",
+                        reason: "a declaration has no colon",
+                    })
+                })?;
+                let property = property_text.trim();
+                let value = value_text.trim();
+                if property.eq_ignore_ascii_case("stop-color") {
+                    color_text = value;
+                } else if property.eq_ignore_ascii_case("stop-opacity") {
+                    opacity_text = value;
+                }
+            }
+        }
+        let base_color = colour("stop-color", color_text)?.unwrap_or(0);
+        let opacity = gradient_fraction("stop-opacity", opacity_text)?.clamp(0.0, 1.0);
+        let (base_alpha, red, green, blue) = super::image::channels(base_color);
+        // SVG opacity is a unit interval; rounding to an alpha byte is the required quantization.
+        let stop_alpha = (f32::from(base_alpha) * opacity).round() as u8;
+        stops.push(GradientStop {
+            offset: offset.clamp(previous_offset, 1.0),
+            color: super::image::argb(stop_alpha, red, green, blue),
+        });
+        previous_offset = offset.clamp(previous_offset, 1.0);
+    }
+    Ok(stops)
+}
+
+/// A fraction expressed as a number or percentage.
+fn gradient_fraction(attribute: &'static str, text: &str) -> Result<f32> {
+    let trimmed = text.trim();
+    match trimmed.strip_suffix('%') {
+        Some(percent) => finite(number(attribute, percent)? / 100.0),
+        None => number(attribute, trimmed),
+    }
+}
+
 /// A list of SVG transforms, composed in their written order.
 fn parse_transform_list(text: &str) -> Result<Transform> {
     let mut remaining = text.trim_start();
@@ -499,10 +738,16 @@ fn hex_colour(text: &str) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum FillSource {
+    Solid(u32),
+    Gradient(String),
+}
+
 /// The paint an element inherits from its groups, or sets itself.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Presentation {
-    fill: Option<u32>,
+    fill: Option<FillSource>,
     stroke: Option<u32>,
     stroke_weight: f32,
 }
@@ -510,11 +755,31 @@ struct Presentation {
 impl Default for Presentation {
     fn default() -> Self {
         Presentation {
-            fill: Some(0xFF00_0000),
+            fill: Some(FillSource::Solid(0xFF00_0000)),
             stroke: None,
             stroke_weight: 1.0,
         }
     }
+}
+
+/// Read a fill colour or a local gradient reference.
+fn fill_source(attribute: &'static str, text: &str) -> Result<Option<FillSource>> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if let Some(id) = gradient_reference(trimmed) {
+        return Ok(Some(FillSource::Gradient(id.to_owned())));
+    }
+    Ok(colour(attribute, trimmed)?.map(FillSource::Solid))
+}
+
+/// The identifier inside a local SVG paint reference such as `url(#gradient)`.
+fn gradient_reference(text: &str) -> Option<&str> {
+    let content = text.strip_prefix("url(")?.strip_suffix(')')?.trim();
+    let unquoted = content.trim_matches(['\'', '"']);
+    let id = unquoted.strip_prefix('#')?;
+    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
 }
 
 /// The paint of an element: presentation attributes first, then inline declarations, over what it
@@ -522,7 +787,7 @@ impl Default for Presentation {
 fn presentation(element: &Element, inherited: Presentation) -> Result<Presentation> {
     let mut paint = inherited;
     if let Some(text) = element.attribute("fill") {
-        paint.fill = colour("fill", text)?;
+        paint.fill = fill_source("fill", text)?;
     }
     if let Some(text) = element.attribute("stroke") {
         paint.stroke = colour("stroke", text)?;
@@ -552,7 +817,7 @@ fn inline_style(style: &str, paint: &mut Presentation) -> Result<()> {
         let property = property_text.trim();
         let value = value_text.trim();
         if property.eq_ignore_ascii_case("fill") {
-            paint.fill = inline_colour(value);
+            paint.fill = inline_fill(value);
         } else if property.eq_ignore_ascii_case("stroke") {
             paint.stroke = inline_colour(value);
         } else if property.eq_ignore_ascii_case("stroke-width") {
@@ -560,6 +825,14 @@ fn inline_style(style: &str, paint: &mut Presentation) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A style fill; unsupported colours become opaque black as in Warp 10's SVG reader.
+fn inline_fill(text: &str) -> Option<FillSource> {
+    if let Some(id) = gradient_reference(text.trim()) {
+        return Some(FillSource::Gradient(id.to_owned()));
+    }
+    inline_colour(text).map(FillSource::Solid)
 }
 
 /// A style colour; unsupported values become opaque black as in Warp 10's SVG reader.
@@ -587,13 +860,106 @@ fn inline_stroke_width(text: &str) -> f32 {
     }
 }
 
-/// A piece of the shape with the paint of the element it comes from.
-fn piece(outline: Outline, paint: Presentation) -> Piece {
-    Piece {
-        outline,
-        fill: paint.fill,
-        stroke: paint.stroke,
-        stroke_weight: paint.stroke_weight,
+/// Resolve an element's fill against its local geometry and SVG transform.
+fn resolved_fill(
+    source: Option<&FillSource>,
+    outline: &Outline,
+    transform: &Transform,
+    definitions: &HashMap<String, GradientDefinition>,
+    viewport: [f32; 4],
+) -> Result<Option<Fill>> {
+    match source {
+        Some(FillSource::Solid(color)) => Ok(Some(Fill::Solid(*color))),
+        Some(FillSource::Gradient(id)) => {
+            let definition = definitions
+                .get(id)
+                .ok_or_else(|| failure(SvgError::MissingGradient { id: id.clone() }))?;
+            match definition {
+                GradientDefinition::Linear(linear) => Ok(Some(Fill::LinearGradient(
+                    resolve_linear_gradient(linear, outline, transform, viewport)?,
+                ))),
+                GradientDefinition::Unsupported => Err(failure(SvgError::Malformed {
+                    attribute: "fill",
+                    reason: "radial gradients are not supported",
+                })),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Resolve a linear gradient's coordinates into the shape's coordinate space.
+fn resolve_linear_gradient(
+    definition: &LinearGradientDefinition,
+    outline: &Outline,
+    element_transform: &Transform,
+    viewport: [f32; 4],
+) -> Result<LinearGradient> {
+    let (bounds_min, bounds_max) = outline_bounds(outline);
+    let (gradient_transform, start, end) = match definition.units {
+        GradientUnits::ObjectBoundingBox => {
+            let bounds_transform = Transform::from_2d_matrix([
+                finite(bounds_max[0] - bounds_min[0])?,
+                0.0,
+                0.0,
+                finite(bounds_max[1] - bounds_min[1])?,
+                bounds_min[0],
+                bounds_min[1],
+            ]);
+            (
+                bounds_transform.then(&definition.transform)?,
+                [definition.x1.value, definition.y1.value],
+                [definition.x2.value, definition.y2.value],
+            )
+        }
+        GradientUnits::UserSpaceOnUse => (
+            definition.transform,
+            [
+                user_space_coordinate(definition.x1, viewport[0], viewport[2])?,
+                user_space_coordinate(definition.y1, viewport[1], viewport[3])?,
+            ],
+            [
+                user_space_coordinate(definition.x2, viewport[0], viewport[2])?,
+                user_space_coordinate(definition.y2, viewport[1], viewport[3])?,
+            ],
+        ),
+    };
+    let shape_transform = element_transform.then(&gradient_transform)?;
+    let transformed_start = shape_transform.apply(start[0], start[1], 0.0)?;
+    let transformed_end = shape_transform.apply(end[0], end[1], 0.0)?;
+    Ok(LinearGradient {
+        start: [transformed_start[0], transformed_start[1]],
+        end: [transformed_end[0], transformed_end[1]],
+        stops: definition.stops.clone(),
+        spread: definition.spread,
+    })
+}
+
+/// Bounds of the geometry before its element transforms.
+fn outline_bounds(outline: &Outline) -> ([f32; 2], [f32; 2]) {
+    let mut points = outline.fill.iter().flatten();
+    let first = points.next().copied().unwrap_or([0.0, 0.0]);
+    let mut minimum = first;
+    let mut maximum = first;
+    for point in points {
+        minimum[0] = minimum[0].min(point[0]);
+        minimum[1] = minimum[1].min(point[1]);
+        maximum[0] = maximum[0].max(point[0]);
+        maximum[1] = maximum[1].max(point[1]);
+    }
+    (minimum, maximum)
+}
+
+/// Convert a gradient coordinate to user units for `userSpaceOnUse`.
+fn user_space_coordinate(
+    coordinate: GradientCoordinate,
+    viewport_origin: f32,
+    viewport_span: f32,
+) -> Result<f32> {
+    if coordinate.percentage {
+        finite(viewport_origin + coordinate.value * viewport_span)
+    } else {
+        Ok(coordinate.value)
     }
 }
 
@@ -602,6 +968,8 @@ fn collect(
     element: &Element,
     inherited: Presentation,
     inherited_transform: Transform,
+    definitions: &HashMap<String, GradientDefinition>,
+    viewport: [f32; 4],
     pieces: &mut Vec<Piece>,
 ) -> Result<()> {
     let paint = presentation(element, inherited)?;
@@ -612,7 +980,14 @@ fn collect(
     let outline = match element.name.as_str() {
         "svg" | "g" => {
             for child in &element.children {
-                collect(child, paint, transform, pieces)?;
+                collect(
+                    child,
+                    paint.clone(),
+                    transform,
+                    definitions,
+                    viewport,
+                    pieces,
+                )?;
             }
             return Ok(());
         }
@@ -647,14 +1022,34 @@ fn collect(
         }
         _ => return Ok(()),
     }?;
-    let outline = transformed_outline(&outline, &transform)?;
+    let fill = resolved_fill(
+        paint.fill.as_ref(),
+        &outline,
+        &transform,
+        definitions,
+        viewport,
+    )?;
+    let transformed_outline = transformed_outline(&outline, &transform)?;
     let mut transformed_paint = paint;
     if transformed_paint.stroke.is_some() {
         transformed_paint.stroke_weight =
             finite(transformed_paint.stroke_weight * transform.plane_scale()?)?;
     }
-    pieces.push(piece(outline, transformed_paint));
+    pieces.push(Piece {
+        outline: transformed_outline,
+        fill,
+        stroke: transformed_paint.stroke,
+        stroke_weight: transformed_paint.stroke_weight,
+    });
     Ok(())
+}
+
+/// Map a point through the SVG root's viewBox scale and origin.
+fn map_view_point(point: [f32; 2], scale: (f32, f32), origin: [f32; 2]) -> Result<[f32; 2]> {
+    Ok([
+        finite(origin[0] + point[0] * scale.0)?,
+        finite(origin[1] + point[1] * scale.1)?,
+    ])
 }
 
 /// Apply an affine matrix to every point of an outline.

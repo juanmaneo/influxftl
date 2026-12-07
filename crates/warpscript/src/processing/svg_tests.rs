@@ -257,16 +257,16 @@ fn paint_is_inherited_from_the_groups_and_set_by_the_element() {
 </g></svg>"##,
     )
     .pieces;
-    let paint = |piece: &Piece| (piece.fill, piece.stroke, piece.stroke_weight);
+    let paint = |piece: &Piece| (piece.fill.clone(), piece.stroke, piece.stroke_weight);
     assert_eq!(pieces.len(), 3);
     assert_eq!(
         paint(&pieces[0]),
-        (Some(0xFFAA_BBCC), Some(0xFFFF_FFFF), 2.0)
+        (Some(Fill::Solid(0xFFAA_BBCC)), Some(0xFFFF_FFFF), 2.0)
     );
     assert_eq!(paint(&pieces[1]), (None, Some(0xFFFF_FFFF), 2.0));
     assert_eq!(
         paint(&pieces[2]),
-        (Some(0xFF00_0000), Some(0xFF12_3456), 0.5)
+        (Some(Fill::Solid(0xFF00_0000)), Some(0xFF12_3456), 0.5)
     );
 }
 
@@ -274,18 +274,18 @@ fn paint_is_inherited_from_the_groups_and_set_by_the_element() {
 fn an_element_without_paint_is_filled_black_and_not_stroked() {
     let piece = piece_of(r#"<rect width="1" height="1"/>"#);
     assert_eq!(
-        (piece.fill, piece.stroke, piece.stroke_weight),
-        (Some(0xFF00_0000), None, 1.0)
+        (piece.fill.clone(), piece.stroke, piece.stroke_weight),
+        (Some(Fill::Solid(0xFF00_0000)), None, 1.0)
     );
 }
 
 #[test]
 fn named_colours_and_transparent_are_read() {
     let piece = piece_of(r#"<rect width="1" height="1" fill="ReD" stroke="RebeccaPurple"/>"#);
-    assert_eq!(piece.fill, Some(0xFFFF_0000));
+    assert_eq!(piece.fill, Some(Fill::Solid(0xFFFF_0000)));
     assert_eq!(piece.stroke, Some(0xFF66_3399));
     let transparent = piece_of(r#"<rect width="1" height="1" fill="transparent"/>"#);
-    assert_eq!(transparent.fill, Some(0));
+    assert_eq!(transparent.fill, Some(Fill::Solid(0)));
 }
 
 #[test]
@@ -299,12 +299,20 @@ fn inline_styles_override_attributes_and_inherit_through_groups() {
     .pieces;
     assert_eq!(pieces.len(), 2);
     assert_eq!(
-        (pieces[0].fill, pieces[0].stroke, pieces[0].stroke_weight),
-        (Some(0xFFFF_0000), Some(0xFF00_00FF), 3.0)
+        (
+            pieces[0].fill.clone(),
+            pieces[0].stroke,
+            pieces[0].stroke_weight,
+        ),
+        (Some(Fill::Solid(0xFFFF_0000)), Some(0xFF00_00FF), 3.0)
     );
     assert_eq!(
-        (pieces[1].fill, pieces[1].stroke, pieces[1].stroke_weight),
-        (Some(0xFF00_8000), Some(0xFF00_00FF), 2.0)
+        (
+            pieces[1].fill.clone(),
+            pieces[1].stroke,
+            pieces[1].stroke_weight,
+        ),
+        (Some(Fill::Solid(0xFF00_8000)), Some(0xFF00_00FF), 2.0)
     );
 }
 
@@ -313,7 +321,7 @@ fn inline_styles_ignore_unknown_properties_and_use_warp_fallbacks() {
     let piece = piece_of(
         r#"<rect width="1" height="1" fill="white" stroke="red" style="unknown: ignored; fill: invalid-color; stroke-width: thick"/>"#,
     );
-    assert_eq!(piece.fill, Some(0xFF00_0000));
+    assert_eq!(piece.fill, Some(Fill::Solid(0xFF00_0000)));
     assert_eq!(piece.stroke, Some(0xFFFF_0000));
     assert_eq!(piece.stroke_weight, 0.0);
 }

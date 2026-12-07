@@ -8,6 +8,7 @@
 use super::Graphics;
 use super::finite;
 use super::path::{Coverage, Ring, Subpath, cover, disc, stroke_outline};
+use super::shape::LinearGradient;
 use crate::error::Result;
 
 /// The geometry a drawing function produces, in the coordinates of the script.
@@ -72,7 +73,30 @@ fn pixel_ring(x: f32, y: f32) -> Ring {
 impl Graphics {
     /// Draw `outline` with the transform, style and clip of this context.
     pub fn draw(&mut self, outline: &Outline) -> Result<()> {
-        if let Some(colour) = self.style.fill
+        self.draw_with_gradient(outline, None)
+    }
+
+    /// Draw `outline` with the current stroke and either its current solid fill or `gradient`.
+    pub(super) fn draw_with_gradient(
+        &mut self,
+        outline: &Outline,
+        paint: Option<(&LinearGradient, [f32; 6])>,
+    ) -> Result<()> {
+        if let Some((gradient, inverse)) = paint {
+            if !outline.fill.is_empty() {
+                let rings = outline
+                    .fill
+                    .iter()
+                    .map(|ring| {
+                        ring.iter()
+                            .map(|&point| self.device(point))
+                            .collect::<Result<Ring>>()
+                    })
+                    .collect::<Result<Vec<Ring>>>()?;
+                let coverage = cover(&rings, self.image.width, self.image.height)?;
+                self.paint_gradient(&coverage, gradient, inverse)?;
+            }
+        } else if let Some(fill_colour) = self.style.fill
             && !outline.fill.is_empty()
         {
             let rings = outline
@@ -80,19 +104,19 @@ impl Graphics {
                 .iter()
                 .map(|ring| {
                     ring.iter()
-                        .map(|&p| self.device(p))
+                        .map(|&point| self.device(point))
                         .collect::<Result<Ring>>()
                 })
                 .collect::<Result<Vec<Ring>>>()?;
             let coverage = cover(&rings, self.image.width, self.image.height)?;
-            self.paint(&coverage, colour);
+            self.paint(&coverage, fill_colour);
         }
-        if let Some(colour) = self.style.stroke
+        if let Some(stroke_colour) = self.style.stroke
             && (!outline.stroke.is_empty() || !outline.points.is_empty())
         {
             let rings = self.stroke_rings(outline)?;
             let coverage = cover(&rings, self.image.width, self.image.height)?;
-            self.paint(&coverage, colour);
+            self.paint(&coverage, stroke_colour);
         }
         Ok(())
     }
@@ -139,6 +163,30 @@ impl Graphics {
             });
         }
         Ok(rings)
+    }
+
+    /// Paint `gradient` over each covered pixel, mapping device coordinates back to the shape.
+    fn paint_gradient(
+        &mut self,
+        coverage: &Coverage,
+        gradient: &LinearGradient,
+        inverse: [f32; 6],
+    ) -> Result<()> {
+        let (blend, clip, columns) = (self.style.blend, self.clip, self.image.width);
+        let [x_from_x, x_from_y, x_offset, y_from_x, y_from_y, y_offset] = inverse;
+        for (column, row) in coverage.pixels() {
+            if clip.is_none_or(|clip| clip.contains(column as i64, row as i64)) {
+                // Raster pixel indices are intentionally converted to the f32 coordinate space.
+                let device_x = column as f32 + 0.5;
+                let device_y = row as f32 + 0.5;
+                let shape_x = super::finite(x_from_x * device_x + x_from_y * device_y + x_offset)?;
+                let shape_y = super::finite(y_from_x * device_x + y_from_y * device_y + y_offset)?;
+                let colour = gradient.sample([shape_x, shape_y])?;
+                let index = row * columns + column;
+                self.image.pixels[index] = blend.mix(self.image.pixels[index], colour);
+            }
+        }
+        Ok(())
     }
 
     /// Paint `colour` over each covered pixel that is inside the clip, blended with what is there.
