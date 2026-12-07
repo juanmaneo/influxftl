@@ -9,6 +9,8 @@ use warpscript::datastore::Datastore;
 use warpscript::functions::json::{JsonError, JsonOptions, to_json};
 use warpscript::{Error, Stack, Value};
 
+use crate::HostConfig;
+
 /// A script that ran.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Execution {
@@ -61,7 +63,22 @@ pub fn execute(
     script: &str,
     datastore: Option<Arc<dyn Datastore>>,
 ) -> Result<Execution, ScriptError> {
+    execute_with_config(script, datastore, &HostConfig::default())
+}
+
+/// Run a script with the stack settings supplied by the host.
+///
+/// # Errors
+///
+/// The failure of the script, with the line it happened on, or a stack that cannot be written
+/// as JSON.
+pub fn execute_with_config(
+    script: &str,
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
+    host_config.install(&mut stack);
     stack.set_datastore(datastore);
     stack
         .exec_checked(script)

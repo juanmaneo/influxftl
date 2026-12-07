@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod exec;
+pub mod host;
 pub mod http;
 pub mod influx;
 
@@ -20,6 +21,7 @@ use anyhow::Context;
 use warpscript::datastore::{Datastore, MemoryDatastore};
 
 use cli::{Command, USAGE};
+pub use host::{HostConfig, HostConfigError};
 
 /// The standard streams of a command, which tests replace.
 pub struct Io<'a> {
@@ -65,7 +67,7 @@ pub fn datastore_from(
 ///
 /// A wrong command line, a script that fails, a file or a socket that cannot be used.
 pub fn run(args: &[String], io: &mut Io<'_>) -> anyhow::Result<()> {
-    run_with(args, io, None)
+    run_with_config(args, io, None, &HostConfig::default())
 }
 
 /// [`run`], `serve` stopping after `connections` connections (it serves for ever without).
@@ -77,6 +79,20 @@ pub fn run_with(
     args: &[String],
     io: &mut Io<'_>,
     connections: Option<usize>,
+) -> anyhow::Result<()> {
+    run_with_config(args, io, connections, &HostConfig::default())
+}
+
+/// Run a command line with the host-provided stack configuration.
+///
+/// # Errors
+///
+/// A wrong command line, a script that fails, a file or a socket that cannot be used.
+pub fn run_with_config(
+    args: &[String],
+    io: &mut Io<'_>,
+    connections: Option<usize>,
+    host_config: &HostConfig,
 ) -> anyhow::Result<()> {
     let output = match cli::parse(args)? {
         Command::Summary => format!(
@@ -97,7 +113,7 @@ pub fn run_with(
                     script
                 }
             };
-            stacks(&[(None, script)], io.datastore.as_ref())?
+            stacks(&[(None, script)], io.datastore.as_ref(), host_config)?
         }
         Command::Run(files) => {
             let mut scripts = Vec::new();
@@ -106,9 +122,9 @@ pub fn run_with(
                     .with_context(|| format!("reading {}", file.display()))?;
                 scripts.push((Some(file), script));
             }
-            stacks(&scripts, io.datastore.as_ref())?
+            stacks(&scripts, io.datastore.as_ref(), host_config)?
         }
-        Command::Serve(address) => return serve(&address, io, connections),
+        Command::Serve(address) => return serve(&address, io, connections, host_config),
     };
     io.stdout
         .write_all(output.as_bytes())
@@ -120,13 +136,15 @@ pub fn run_with(
 fn stacks(
     scripts: &[(Option<PathBuf>, String)],
     datastore: Option<&Arc<dyn Datastore>>,
+    host_config: &HostConfig,
 ) -> anyhow::Result<String> {
     let mut output = String::new();
     for (file, script) in scripts {
-        let execution = exec::execute(script, datastore.cloned()).with_context(|| match file {
-            Some(file) => format!("running {}", file.display()),
-            None => "running the script".to_owned(),
-        })?;
+        let execution = exec::execute_with_config(script, datastore.cloned(), host_config)
+            .with_context(|| match file {
+                Some(file) => format!("running {}", file.display()),
+                None => "running the script".to_owned(),
+            })?;
         output.push_str(&execution.json);
         output.push('\n');
     }
@@ -134,11 +152,17 @@ fn stacks(
 }
 
 /// Serve the execution endpoint on an address.
-fn serve(address: &str, io: &mut Io<'_>, connections: Option<usize>) -> anyhow::Result<()> {
+fn serve(
+    address: &str,
+    io: &mut Io<'_>,
+    connections: Option<usize>,
+    host_config: &HostConfig,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(address).with_context(|| format!("listening on {address}"))?;
     writeln!(io.stdout, "influxftl: listening on http://{address}").context("writing to stdout")?;
     io.stdout.flush().context("flushing stdout")?;
-    http::serve(&listener, connections, io.datastore.as_ref()).context("serving")
+    http::serve_with_config(&listener, connections, io.datastore.as_ref(), host_config)
+        .context("serving")
 }
 
 #[cfg(test)]

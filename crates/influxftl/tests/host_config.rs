@@ -1,0 +1,253 @@
+// Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
+
+//! Process-level tests of host configuration in the production CLI and HTTP server.
+
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Output};
+use std::time::Duration;
+
+use influxftl::host::{
+    CAPABILITIES_VARIABLE, CAPADD_TOKENS_VARIABLE, CONFIG_VARIABLE, METASETS_KEY_VARIABLE,
+};
+use influxftl::{HostConfig, HostConfigError};
+
+const METASETS_TEST_VECTOR: &str = "hex:000102030405060708090a0b0c0d0e0f";
+
+fn binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_influxftl"));
+    command
+        .env_remove(CAPABILITIES_VARIABLE)
+        .env_remove(CAPADD_TOKENS_VARIABLE)
+        .env_remove(CONFIG_VARIABLE)
+        .env_remove(METASETS_KEY_VARIABLE)
+        .env_remove("INFLUXFTL_DATASTORE");
+    command
+}
+
+fn eval(script: &str) -> io::Result<Output> {
+    binary().args(["eval", script]).output()
+}
+
+#[test]
+fn initial_capabilities_reach_cli_and_http_stacks() -> Result<(), Box<dyn Error>> {
+    let cli_output = binary()
+        .env(CAPABILITIES_VARIABLE, r#"{"limits":"configured"}"#)
+        .args(["eval", "'limits' CAPGET"])
+        .output()?;
+    assert!(
+        cli_output.status.success(),
+        "the configured CLI run should succeed"
+    );
+    assert_eq!(cli_output.stdout, b"[\"configured\"]\n");
+
+    let address = format!("127.0.0.1:{}", free_port()?);
+    let mut server = RunningServer {
+        child: binary()
+            .env(CAPABILITIES_VARIABLE, r#"{"limits":"http"}"#)
+            .arg("serve")
+            .args(["--listen", &address])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?,
+        stopped: false,
+    };
+    let server_stdout = server.child.stdout.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "the server stdout was not piped")
+    })?;
+    let mut announcement = String::new();
+    BufReader::new(server_stdout).read_line(&mut announcement)?;
+    assert!(announcement.contains(&address), "{announcement}");
+
+    let mut client = TcpStream::connect(&address)?;
+    let script = "'limits' CAPCHECK";
+    write!(
+        client,
+        "POST /api/v0/exec HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n{script}",
+        script.len()
+    )?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+    server.stop()?;
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\n[true]"), "{response}");
+    Ok(())
+}
+
+#[test]
+fn capadd_uses_an_exact_configured_token_allowlist() -> Result<(), Box<dyn Error>> {
+    let result = binary()
+        .env(
+            CAPADD_TOKENS_VARIABLE,
+            r#"{"configured-token":{".cap:limits":"configured"}}"#,
+        )
+        .args(["eval", "'configured-token' CAPADD 'limits' CAPGET"])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "the configured token should resolve"
+    );
+    assert_eq!(result.stdout, b"[\"configured\"]\n");
+
+    let denied = eval("'not-configured' CAPADD")?;
+    assert!(
+        !denied.status.success(),
+        "an unknown token should be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("invalid token."),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn config_and_metasets_key_reach_script_stacks() -> Result<(), Box<dyn Error>> {
+    let config = r#"{"warp.aes.metasets":"raw:ignored","warp.ident":"configured"}"#;
+    let identity = binary()
+        .env(CONFIG_VARIABLE, config)
+        .args(["eval", "IDENT"])
+        .output()?;
+    assert!(identity.status.success(), "IDENT should read host config");
+    assert_eq!(identity.stdout, b"[\"configured\"]\n");
+
+    let result = binary()
+        .env(CONFIG_VARIABLE, config)
+        .env(METASETS_KEY_VARIABLE, METASETS_TEST_VECTOR)
+        .args(["eval", "[ 'token' 'cpu' {} NaN NaN NaN 1000 ] METASET"])
+        .output()?;
+    assert!(
+        !result.status.success(),
+        "METASET needs a connected datastore"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("METASET needs a datastore"), "{stderr}");
+    assert!(
+        !stderr.contains("is disabled, as no key is set"),
+        "the configured key should enable the function: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn host_config_reports_typed_validation_errors() {
+    let malformed_capabilities = HostConfig::from_lookup(&|name| {
+        (name == CAPABILITIES_VARIABLE).then(|| OsString::from(r#"{"limits":false}"#))
+    })
+    .expect_err("non-string capability values should be rejected");
+    assert!(matches!(
+        &malformed_capabilities,
+        HostConfigError::InvalidStringMap { name, .. } if *name == CAPABILITIES_VARIABLE
+    ));
+    assert_eq!(
+        malformed_capabilities.to_string(),
+        "INFLUXFTL_CAPABILITIES must be a JSON object of string values"
+    );
+    assert!(malformed_capabilities.source().is_some());
+
+    let malformed_tokens = HostConfig::from_lookup(&|name| {
+        (name == CAPADD_TOKENS_VARIABLE).then(|| OsString::from(r#"{"token":[]}"#))
+    })
+    .expect_err("token entries must be attribute objects");
+    assert!(matches!(
+        malformed_tokens,
+        HostConfigError::InvalidTokenMap(_)
+    ));
+    assert_eq!(
+        malformed_tokens.to_string(),
+        "INFLUXFTL_CAPADD_TOKENS must map literal tokens to attribute objects"
+    );
+
+    let empty_token = HostConfig::from_lookup(&|name| {
+        (name == CAPADD_TOKENS_VARIABLE).then(|| OsString::from(r#"{"":{".cap:limits":"x"}}"#))
+    })
+    .expect_err("empty tokens should be rejected");
+    assert!(matches!(empty_token, HostConfigError::EmptyToken));
+    assert_eq!(
+        empty_token.to_string(),
+        "INFLUXFTL_CAPADD_TOKENS contains an empty token"
+    );
+
+    let invalid_attribute = HostConfig::from_lookup(&|name| {
+        (name == CAPADD_TOKENS_VARIABLE).then(|| OsString::from(r#"{"token":{"limits":"x"}}"#))
+    })
+    .expect_err("non-capability token attributes should be rejected");
+    assert!(matches!(
+        &invalid_attribute,
+        HostConfigError::InvalidTokenAttribute { attribute } if attribute == "limits"
+    ));
+    assert_eq!(
+        invalid_attribute.to_string(),
+        "INFLUXFTL_CAPADD_TOKENS attributes must have a non-empty .cap: name (got \"limits\")"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_config_reports_non_utf8_settings_as_typed_errors() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let error = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from_vec(vec![0xff]))
+    })
+    .expect_err("non-UTF-8 settings should be rejected");
+    assert!(matches!(
+        error,
+        HostConfigError::NonUtf8Setting { name } if name == CONFIG_VARIABLE
+    ));
+    assert_eq!(error.to_string(), "INFLUXFTL_CONFIG is not UTF-8");
+}
+
+#[test]
+fn malformed_host_configuration_fails_before_running_scripts() -> Result<(), Box<dyn Error>> {
+    let result = binary()
+        .env(CAPABILITIES_VARIABLE, "not-json")
+        .args(["eval", "1"])
+        .output()?;
+    assert!(!result.status.success(), "invalid JSON should be rejected");
+    assert!(result.stdout.is_empty(), "no script should have run");
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("INFLUXFTL_CAPABILITIES must be a JSON object of string values"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+fn free_port() -> io::Result<u16> {
+    TcpListener::bind("127.0.0.1:0")?
+        .local_addr()
+        .map(|address| address.port())
+}
+
+struct RunningServer {
+    child: Child,
+    stopped: bool,
+}
+
+impl RunningServer {
+    fn stop(&mut self) -> io::Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        let kill_result = self.child.kill();
+        let wait_result = self.child.wait();
+        self.stopped = true;
+        kill_result?;
+        wait_result.map(|_| ())
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        // Cleanup is best-effort so an assertion failure remains the reported test failure.
+        if let Err(error) = self.stop() {
+            eprintln!("test server cleanup could not stop the process: {error}");
+        }
+    }
+}

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use warpscript::datastore::Datastore;
 
+use crate::HostConfig;
 use crate::exec::{self, ScriptError};
 
 /// The largest head (request line and headers) of a request.
@@ -189,39 +190,49 @@ fn header_value(text: &str) -> String {
 }
 
 /// Run the script of a request and answer.
-fn exec(script: &[u8], datastore: Option<Arc<dyn Datastore>>) -> Result<Response, Rejection> {
+fn exec(
+    script: &[u8],
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
     let start = Instant::now();
-    Ok(match exec::execute(script, datastore) {
-        Ok(execution) => Response {
-            status: 200,
-            reason: "OK",
-            headers: vec![
-                ("Content-Type", "application/json;charset=utf-8".to_owned()),
-                ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
-                ("X-Warp10-Ops", execution.ops.to_string()),
-            ],
-            body: execution.json.into_bytes(),
-        },
-        Err(ScriptError { line, message }) => {
-            let mut response = Response::text(500, "Internal Server Error", &message);
-            response
-                .headers
-                .push(("X-Warp10-Error-Message", header_value(&message)));
-            if let Some(line) = line {
+    Ok(
+        match exec::execute_with_config(script, datastore, host_config) {
+            Ok(execution) => Response {
+                status: 200,
+                reason: "OK",
+                headers: vec![
+                    ("Content-Type", "application/json;charset=utf-8".to_owned()),
+                    ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
+                    ("X-Warp10-Ops", execution.ops.to_string()),
+                ],
+                body: execution.json.into_bytes(),
+            },
+            Err(ScriptError { line, message }) => {
+                let mut response = Response::text(500, "Internal Server Error", &message);
                 response
                     .headers
-                    .push(("X-Warp10-Error-Line", line.to_string()));
+                    .push(("X-Warp10-Error-Message", header_value(&message)));
+                if let Some(line) = line {
+                    response
+                        .headers
+                        .push(("X-Warp10-Error-Line", line.to_string()));
+                }
+                response
             }
-            response
-        }
-    })
+        },
+    )
 }
 
 /// The answer to a request.
-fn route(request: &Request, datastore: Option<Arc<dyn Datastore>>) -> Result<Response, Rejection> {
+fn route(
+    request: &Request,
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> Result<Response, Rejection> {
     match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/api/v0/exec") => exec(&request.body, datastore),
+        ("POST", "/api/v0/exec") => exec(&request.body, datastore, host_config),
         ("GET", "/health") => Ok(Response::text(200, "OK", "ok")),
         (_, "/api/v0/exec" | "/health") => Err(Rejection::MethodNotAllowed),
         _ => Err(Rejection::NotFound),
@@ -237,6 +248,14 @@ pub fn handle(
     connection: &mut dyn Duplex,
     datastore: Option<Arc<dyn Datastore>>,
 ) -> io::Result<()> {
+    handle_configured(connection, datastore, &HostConfig::default())
+}
+
+fn handle_configured(
+    connection: &mut dyn Duplex,
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> io::Result<()> {
     let request = {
         let mut reader = BufReader::new(&mut *connection);
         read_request(&mut reader)
@@ -244,9 +263,8 @@ pub fn handle(
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => rejection_response(&rejection),
-        Ok(request) => {
-            route(&request, datastore).unwrap_or_else(|rejection| rejection_response(&rejection))
-        }
+        Ok(request) => route(&request, datastore, host_config)
+            .unwrap_or_else(|rejection| rejection_response(&rejection)),
     };
     response.write_to(connection)
 }
@@ -267,7 +285,21 @@ pub fn serve(
     limit: Option<usize>,
     datastore: Option<&Arc<dyn Datastore>>,
 ) -> io::Result<()> {
-    serve_connections(&mut listener.incoming(), limit, datastore)
+    serve_with_config(listener, limit, datastore, &HostConfig::default())
+}
+
+/// Serve connections with the stack settings supplied by the host.
+///
+/// # Errors
+///
+/// The listener failed to accept a connection.
+pub fn serve_with_config(
+    listener: &TcpListener,
+    limit: Option<usize>,
+    datastore: Option<&Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> io::Result<()> {
+    serve_connections_configured(&mut listener.incoming(), limit, datastore, host_config)
 }
 
 /// Serve connections, a thread for each one, `limit` of them or all of them.
@@ -280,13 +312,24 @@ pub fn serve_connections(
     limit: Option<usize>,
     datastore: Option<&Arc<dyn Datastore>>,
 ) -> io::Result<()> {
+    serve_connections_configured(connections, limit, datastore, &HostConfig::default())
+}
+
+fn serve_connections_configured(
+    connections: &mut dyn Iterator<Item = io::Result<TcpStream>>,
+    limit: Option<usize>,
+    datastore: Option<&Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+) -> io::Result<()> {
+    let shared_config = Arc::new(host_config.clone());
     let mut handlers = Vec::new();
-    for (served, connection) in connections.enumerate() {
-        let mut connection = connection?;
-        let datastore = datastore.cloned();
+    for (served, accepted) in connections.enumerate() {
+        let mut connection = accepted?;
+        let worker_datastore = datastore.cloned();
+        let worker_config = Arc::clone(&shared_config);
         handlers.push(thread::spawn(move || {
             // A client that goes away is not the concern of the server.
-            if let Err(err) = handle(&mut connection, datastore) {
+            if let Err(err) = handle_configured(&mut connection, worker_datastore, &worker_config) {
                 eprintln!("influxftl: {err}");
             }
         }));

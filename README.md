@@ -161,6 +161,32 @@ cargo run -p influxftl -- eval "NEWGTS 'cpu' RENAME { 'host' 'a' } RELABEL 10 Na
 INFLUXFTL_DATASTORE=memory cargo run -p influxftl -- serve
 ```
 
+### Host stack configuration
+
+The binary reads these optional settings once at startup and installs them on every CLI and
+`/api/v0/exec` stack:
+
+- `INFLUXFTL_CAPABILITIES`: a JSON object of initial capability names to string values, for
+  example `'{"limits":"enabled","maxops":"500000"}'`. These are grants to every script run
+  by this process; choose values appropriate to the trust level of the endpoint.
+- `INFLUXFTL_CONFIG`: a JSON object of WarpScript configuration property names to string values.
+- `INFLUXFTL_METASETS_KEY`: the `warp.aes.metasets` key as `hex:` followed by 32, 48 or 64 hex
+  digits, or `base64:` followed by a base64-encoded 16, 24 or 32-byte AES key. This dedicated
+  value overrides `warp.aes.metasets` in `INFLUXFTL_CONFIG`. Do not put real key material in
+  source control or command-line arguments; provide it through the environment or a secret
+  manager that injects environment variables.
+- `INFLUXFTL_CAPADD_TOKENS`: a JSON object mapping exact token strings to `.cap:` attribute maps,
+  for example `'{"<admin-supplied-token>":{".cap:limits":"enabled"}}'`. `CAPADD` only resolves
+  exact strings present in this configured allowlist. This is not Warp 10 token validation,
+  token decoding, or request authentication. Protect the HTTP endpoint independently and do not
+  use this map as an authentication mechanism. Treat both token strings and capability values as
+  sensitive: do not hardcode or log them, and restrict access to the process environment.
+
+The JSON variables must contain objects with string values (except `INFLUXFTL_CAPADD_TOKENS`,
+whose values are objects of `.cap:` string attributes). The binary does not install a secure-script
+codec: `SECURE`, `UNSECURE` and `EVALSECURE` remain unavailable because the project has no verified
+Warp 10-interoperable Thrift/GZIP/AES implementation.
+
 Embedding the engine:
 
 ```rust
