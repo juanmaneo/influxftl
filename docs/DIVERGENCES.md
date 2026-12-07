@@ -226,8 +226,15 @@ Supported Java syntax: lookahead and lookbehind, backreferences (`\1`, `\k<name>
 
 Known gaps and differences:
 
-- Not supported: the `\p{javaLowerCase}`-style classes, control escapes `\cX`, octal escapes
-  `\0nn`, `\uXXXX` escapes denoting a lone surrogate.
+- The Java `Character` pseudo-properties `javaLowerCase`, `javaUpperCase`, `javaAlphabetic`,
+  `javaIdeographic`, `javaTitleCase`, `javaDigit`, `javaDefined`, `javaLetter`,
+  `javaLetterOrDigit`, `javaSpaceChar`, `javaWhitespace`, `javaISOControl`, `javaMirrored`,
+  `javaJavaIdentifierStart`, `javaJavaIdentifierPart`, `javaUnicodeIdentifierStart`,
+  `javaUnicodeIdentifierPart` and `javaIdentifierIgnorable` are translated to the backend's
+  corresponding Unicode classes (general categories, `ID_Start`, `ID_Continue`, and the
+  JDK's definitions of ignorable characters). Membership therefore follows the Unicode tables
+  bundled with Rust's regex engine and may differ from the target JDK's Unicode version.
+  Not supported: `\uXXXX` escapes denoting a lone surrogate.
 - `\d`, `\w`, `\s` and `.` / `$` are translated toward Java semantics (ASCII classes unless
   `(?U)`, Java line terminators, `(?d)` Unix lines). Literal leading and trailing hyphens and
   mixed complemented shorthands such as `[^\Dx]` are supported. Oracle tests cover nested

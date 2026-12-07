@@ -1054,6 +1054,109 @@ fn regex_flag_group(
     Some((index, translated, flags, delimiter == b':'))
 }
 
+fn parse_java_escape(source: &str, start: usize) -> Option<(usize, Option<u32>)> {
+    if source.as_bytes().get(start) != Some(&b'\\') {
+        return None;
+    }
+    let escaped = source.get(start + 1..)?.chars().next()?;
+    let mut end = start + 1 + escaped.len_utf8();
+    let value = match escaped {
+        'c' => {
+            let control = source.get(end..)?.chars().next()?;
+            end += control.len_utf8();
+            Some(u32::from(control) ^ 0x40)
+        }
+        '0' => {
+            let first = source.get(end..).and_then(|rest| rest.chars().next());
+            let limit = match first {
+                Some('0'..='3') => 3,
+                Some('4'..='7') => 2,
+                _ => 0,
+            };
+            let mut value = 0_u32;
+            for _ in 0..limit {
+                let Some(digit @ '0'..='7') =
+                    source.get(end..).and_then(|rest| rest.chars().next())
+                else {
+                    break;
+                };
+                value = value * 8 + (u32::from(digit) - u32::from('0'));
+                end += digit.len_utf8();
+            }
+            Some(value)
+        }
+        _ => None,
+    };
+    Some((end, value))
+}
+
+fn push_regex_codepoint(output: &mut String, codepoint: u32) {
+    output.push_str(&format!("\\x{{{codepoint:x}}}"));
+}
+
+fn java_character_property(source: &str, start: usize) -> Option<(usize, &'static str)> {
+    let bytes = source.as_bytes();
+    let negated = match bytes.get(start..start + 3)? {
+        [b'\\', b'p', b'{'] => false,
+        [b'\\', b'P', b'{'] => true,
+        _ => return None,
+    };
+    let end = source.get(start + 3..)?.find('}')? + start + 3;
+    let name = &source[start + 3..end];
+    let translated = match (name, negated) {
+        ("javaLowerCase", false) => r"\p{Lowercase}",
+        ("javaLowerCase", true) => r"\P{Lowercase}",
+        ("javaUpperCase", false) => r"\p{Uppercase}",
+        ("javaUpperCase", true) => r"\P{Uppercase}",
+        ("javaAlphabetic", false) => r"\p{Alphabetic}",
+        ("javaAlphabetic", true) => r"\P{Alphabetic}",
+        ("javaIdeographic", false) => r"\p{Ideographic}",
+        ("javaIdeographic", true) => r"\P{Ideographic}",
+        ("javaTitleCase", false) => r"\p{Lt}",
+        ("javaTitleCase", true) => r"\P{Lt}",
+        ("javaDigit", false) => r"\p{Nd}",
+        ("javaDigit", true) => r"\P{Nd}",
+        ("javaDefined", false) => r"\P{Cn}",
+        ("javaDefined", true) => r"\p{Cn}",
+        ("javaLetter", false) => r"\p{L}",
+        ("javaLetter", true) => r"\P{L}",
+        ("javaLetterOrDigit", false) => r"[\p{L}\p{Nd}]",
+        ("javaLetterOrDigit", true) => r"[^\p{L}\p{Nd}]",
+        ("javaSpaceChar", false) => r"[\p{Zs}\p{Zl}\p{Zp}]",
+        ("javaSpaceChar", true) => r"[^\p{Zs}\p{Zl}\p{Zp}]",
+        ("javaWhitespace", false) => {
+            r"[\x{9}-\x{D}\x{1C}-\x{1F}\x{20}\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{2028}-\x{2029}\x{205F}\x{3000}]"
+        }
+        ("javaWhitespace", true) => {
+            r"[^\x{9}-\x{D}\x{1C}-\x{1F}\x{20}\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{2028}-\x{2029}\x{205F}\x{3000}]"
+        }
+        ("javaISOControl", false) => r"[\x{0}-\x{1F}\x{7F}-\x{9F}]",
+        ("javaISOControl", true) => r"[^\x{0}-\x{1F}\x{7F}-\x{9F}]",
+        ("javaMirrored", false) => r"\p{Bidi_Mirrored}",
+        ("javaMirrored", true) => r"\P{Bidi_Mirrored}",
+        ("javaJavaIdentifierStart", false) => r"[\p{L}\p{Nl}\p{Sc}\p{Pc}]",
+        ("javaJavaIdentifierStart", true) => r"[^\p{L}\p{Nl}\p{Sc}\p{Pc}]",
+        ("javaJavaIdentifierPart", false) => {
+            r"[\p{L}\p{Nl}\p{Sc}\p{Pc}\p{Nd}\p{Mn}\p{Mc}\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]"
+        }
+        ("javaJavaIdentifierPart", true) => {
+            r"[^\p{L}\p{Nl}\p{Sc}\p{Pc}\p{Nd}\p{Mn}\p{Mc}\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]"
+        }
+        ("javaUnicodeIdentifierStart", false) => r"\p{ID_Start}",
+        ("javaUnicodeIdentifierStart", true) => r"\P{ID_Start}",
+        ("javaUnicodeIdentifierPart", false) => {
+            r"[\p{ID_Continue}\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]"
+        }
+        ("javaUnicodeIdentifierPart", true) => {
+            r"[^\p{ID_Continue}\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]"
+        }
+        ("javaIdentifierIgnorable", false) => r"[\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]",
+        ("javaIdentifierIgnorable", true) => r"[^\p{Cf}\x{0}-\x{8}\x{E}-\x{1B}\x{7F}-\x{9F}]",
+        _ => return None,
+    };
+    Some((end + 1, translated))
+}
+
 fn class_end(source: &str, start: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut first = vec![true];
@@ -1061,9 +1164,7 @@ fn class_end(source: &str, start: usize) -> Option<usize> {
     while index < bytes.len() {
         match bytes[index] {
             b'\\' => {
-                index += 1;
-                let escaped = source.get(index..)?.chars().next()?;
-                index += escaped.len_utf8();
+                index = parse_java_escape(source, index).map_or(index + 1, |(end, _)| end);
                 if let Some(is_first) = first.last_mut() {
                     *is_first = false;
                 }
@@ -1119,8 +1220,9 @@ fn fold_negated_class(rest: &str, unicode_classes: bool, budget: usize) -> Optio
         }
         position += first.len_utf8();
         if first == '\\' {
-            let escaped = rest.get(position..)?.chars().next()?;
-            position += escaped.len_utf8();
+            let (end, _) = parse_java_escape(rest, start)?;
+            position = end;
+            let escaped = rest.get(start + 1..)?.chars().next()?;
             if ascii_regex_class(escaped).is_some() {
                 members.push(&rest[start..position]);
                 if rest.get(position..)?.starts_with('-') {
@@ -1185,8 +1287,8 @@ fn translate_class(source: &str, unicode_classes: bool, budget: usize) -> Option
         match character {
             '[' => position = class_end(members, position)?,
             '\\' => {
-                position += 1;
-                position += members.get(position..)?.chars().next()?.len_utf8();
+                position =
+                    parse_java_escape(members, position).map_or(position + 1, |(end, _)| end);
             }
             '&' if members[position..].starts_with("&&") => {
                 let left = &members[..position];
@@ -1239,6 +1341,16 @@ fn translate_class(source: &str, unicode_classes: bool, budget: usize) -> Option
             index = end;
         } else if class_source.as_bytes()[index] == b'\\' {
             let escape_start = index;
+            if let Some((end, translated)) = java_character_property(class_source, index) {
+                output.push_str(translated);
+                index = end;
+                continue;
+            }
+            if let Some((end, Some(codepoint))) = parse_java_escape(class_source, index) {
+                push_regex_codepoint(&mut output, codepoint);
+                index = end;
+                continue;
+            }
             index += 1;
             let escaped = class_source.get(index..)?.chars().next()?;
             index += escaped.len_utf8();
@@ -1285,6 +1397,16 @@ fn translate(source: &str) -> fancy_regex::Result<String> {
         let byte = source.as_bytes()[index];
         if byte == b'\\' {
             let escape_start = index;
+            if let Some((end, translated)) = java_character_property(source, index) {
+                output.push_str(translated);
+                index = end;
+                continue;
+            }
+            if let Some((end, Some(codepoint))) = parse_java_escape(source, index) {
+                push_regex_codepoint(&mut output, codepoint);
+                index = end;
+                continue;
+            }
             index += 1;
             let Some(escaped) = source.get(index..).and_then(|rest| rest.chars().next()) else {
                 output.push('\\');
@@ -1308,10 +1430,7 @@ fn translate(source: &str) -> fancy_regex::Result<String> {
             while scan < class_limit {
                 match source.as_bytes()[scan] {
                     b'\\' => {
-                        scan += 1;
-                        if let Some(character) = source[scan..].chars().next() {
-                            scan += character.len_utf8();
-                        }
+                        scan = parse_java_escape(source, scan).map_or(scan + 1, |(end, _)| end);
                     }
                     b'[' => {
                         let members = &source[scan + 1..];
@@ -2155,7 +2274,34 @@ fn rlpto(stack: &mut Stack) -> Result<()> {
 
 #[cfg(test)]
 mod regex_translation_tests {
-    use super::{FoldedClass, fold_negated_class, translate_class};
+    use super::{
+        FoldedClass, fold_negated_class, java_character_property, parse_java_escape,
+        translate_class,
+    };
+
+    #[test]
+    fn java_control_and_octal_escape_bounds() {
+        assert_eq!(parse_java_escape("x", 0), None);
+        assert_eq!(parse_java_escape("\\", 0), None);
+        assert_eq!(parse_java_escape(r"\c", 0), None);
+        assert_eq!(parse_java_escape(r"\cA", 0), Some((3, Some(1))));
+        assert_eq!(parse_java_escape(r"\01", 0), Some((3, Some(1))));
+        assert_eq!(parse_java_escape(r"\0377", 0), Some((5, Some(255))));
+        assert_eq!(parse_java_escape(r"\0777", 0), Some((4, Some(63))));
+    }
+
+    #[test]
+    fn java_character_properties_support_java_aliases_and_negation() {
+        assert_eq!(
+            java_character_property(r"\p{javaLowerCase}", 0),
+            Some((r"\p{javaLowerCase}".len(), r"\p{Lowercase}"))
+        );
+        assert_eq!(
+            java_character_property(r"\P{javaLetterOrDigit}", 0),
+            Some((r"\P{javaLetterOrDigit}".len(), r"[^\p{L}\p{Nd}]"))
+        );
+        assert_eq!(java_character_property(r"\p{javaUnknown}", 0), None);
+    }
 
     #[test]
     fn negated_predefined_classes_keep_following_hyphens_literal() {

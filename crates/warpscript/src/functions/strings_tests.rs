@@ -621,6 +621,109 @@ fn extended_charset_entries() {
 // -----------------------------------------------------------------------------------------
 
 #[test]
+fn java_regex_control_and_octal_escapes() {
+    assert_top("'%01' URLDECODE '\\cA' MATCH", strings(&["\u{1}"]));
+    assert_top("'%1F' URLDECODE '\\c_' MATCH", strings(&["\u{1f}"]));
+    assert_top("'%0A' URLDECODE '\\012' MATCH", strings(&["\n"]));
+    assert_top("'%C3%BF' URLDECODE '\\0377' MATCH", strings(&["\u{ff}"]));
+    assert_top("'?7' '\\0777' MATCH", strings(&["?7"]));
+    assert_top("' 0' '\\0400' MATCH", strings(&[" 0"]));
+    assert_top("'%01' URLDECODE '[\\cA]' MATCH", strings(&["\u{1}"]));
+    assert_top("'%1D' URLDECODE '[\\c]]' MATCH", strings(&["\u{1d}"]));
+    assert_top("'%00' URLDECODE '\\0' MATCH", strings(&["\0"]));
+    assert_top("'%01' URLDECODE '\\01' MATCH", strings(&["\u{1}"]));
+}
+
+#[test]
+fn java_character_property_classes() {
+    assert_top(r"'a' '\p{javaLowerCase}' MATCH", strings(&["a"]));
+    assert_top(r"'A' '\p{javaLowerCase}' MATCH", strings(&[]));
+    assert_top(
+        r"'%C2%AA' URLDECODE '\p{javaLowerCase}' MATCH",
+        strings(&["ª"]),
+    );
+    assert_top(r"'Ⅰ' '\p{javaUpperCase}' MATCH", strings(&["Ⅰ"]));
+    assert_top(r"'é' '\p{javaAlphabetic}' MATCH", strings(&["é"]));
+    assert_top(r"'一' '\p{javaIdeographic}' MATCH", strings(&["一"]));
+    assert_top(r"'ǅ' '\p{javaTitleCase}' MATCH", strings(&["ǅ"]));
+    assert_top(r"'١' '\p{javaDigit}' MATCH", strings(&["١"]));
+    assert_top(r"'A' '\p{javaDefined}' MATCH", strings(&["A"]));
+    assert_top(r"'%CD%B8' URLDECODE '\p{javaDefined}' MATCH", strings(&[]));
+    assert_top(r"'é' '\p{javaLetter}' MATCH", strings(&["é"]));
+    assert_top(r"'Ⅰ' '\p{javaLetter}' MATCH", strings(&[]));
+    assert_top(r"'١' '\p{javaLetterOrDigit}' MATCH", strings(&["١"]));
+    assert_top(r"'_' '\P{javaLetterOrDigit}' MATCH", strings(&["_"]));
+    assert_top(
+        r"'%C2%A0' URLDECODE '\p{javaSpaceChar}' MATCH",
+        strings(&[" "]),
+    );
+    assert_top(
+        r"'%09' URLDECODE '\p{javaWhitespace}' MATCH",
+        strings(&["\t"]),
+    );
+    assert_top(
+        r"'%C2%A0' URLDECODE '\p{javaWhitespace}' MATCH",
+        strings(&[]),
+    );
+    assert_top(
+        r"'%C2%85' URLDECODE '\p{javaISOControl}' MATCH",
+        strings(&["\u{85}"]),
+    );
+    assert_top(r"'(' '\p{javaMirrored}' MATCH", strings(&["("]));
+    assert_top(r"'a' '[\p{javaLetterOrDigit}]' MATCH", strings(&["a"]));
+    assert_top(r"'_' '[\p{javaLetterOrDigit}]' MATCH", strings(&[]));
+    assert_top(r"'abc' '\p{javaLetter}' 'X' REPLACEALL", "XXX");
+}
+
+#[test]
+fn java_identifier_property_classes() {
+    assert_top(r"'$' '\p{javaJavaIdentifierStart}' MATCH", strings(&["$"]));
+    assert_top(r"'_' '\p{javaJavaIdentifierStart}' MATCH", strings(&["_"]));
+    assert_top(r"'5' '\p{javaJavaIdentifierStart}' MATCH", strings(&[]));
+    assert_top(r"'5' '\p{javaJavaIdentifierPart}' MATCH", strings(&["5"]));
+    assert_top(r"'-' '\p{javaJavaIdentifierPart}' MATCH", strings(&[]));
+    assert_top(r"'-' '\P{javaJavaIdentifierPart}' MATCH", strings(&["-"]));
+    assert_top(
+        r"'%CC%81' URLDECODE '\p{javaJavaIdentifierPart}' MATCH",
+        strings(&["\u{301}"]),
+    );
+    assert_top(
+        r"'%01' URLDECODE '\p{javaJavaIdentifierPart}' MATCH",
+        strings(&["\u{1}"]),
+    );
+    assert_top(
+        r"'%09' URLDECODE '\p{javaJavaIdentifierPart}' MATCH",
+        strings(&[]),
+    );
+    assert_top(
+        r"'%08' URLDECODE '\p{javaIdentifierIgnorable}' MATCH",
+        strings(&["\u{8}"]),
+    );
+    assert_top(
+        r"'%09' URLDECODE '\p{javaIdentifierIgnorable}' MATCH",
+        strings(&[]),
+    );
+    assert_top(
+        r"'%E2%80%8B' URLDECODE '\p{javaIdentifierIgnorable}' MATCH",
+        strings(&["\u{200b}"]),
+    );
+    assert_top(
+        r"'a' '\p{javaUnicodeIdentifierStart}' MATCH",
+        strings(&["a"]),
+    );
+    assert_top(r"'_' '\p{javaUnicodeIdentifierStart}' MATCH", strings(&[]));
+    assert_top(
+        r"'_' '\p{javaUnicodeIdentifierPart}' MATCH",
+        strings(&["_"]),
+    );
+    assert_top(r"'$' '\p{javaUnicodeIdentifierPart}' MATCH", strings(&[]));
+    assert_top(
+        r"'a' '[\p{javaUnicodeIdentifierStart}]' MATCH",
+        strings(&["a"]),
+    );
+}
+
+#[test]
 fn java_regex_ascii_classes_and_line_terminators() {
     assert_top("'%D9%A1' '[\\d]' MATCH", strings(&[]));
     assert_top("'%D9%A1' '[^\\d]' MATCH", strings(&["١"]));
