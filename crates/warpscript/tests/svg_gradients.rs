@@ -144,6 +144,87 @@ fn transparent_stops_composite_through_the_existing_blend_mode() {
 }
 
 #[test]
+fn linear_gradient_inherits_coordinates_units_transform_spread_and_stops() {
+    let shape = svg::parse(
+        r##"<svg width="10" height="10"><defs><linearGradient id="base" gradientUnits="userSpaceOnUse" x1="10%" y1="20%" x2="70%" y2="80%" gradientTransform="translate(2 3)" spreadMethod="reflect"><title>Template details</title><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><linearGradient id="child" href="#base"/></defs><rect width="10" height="10" fill="url(#child)"/></svg>"##,
+    )
+    .expect("the template gradient should parse");
+    let gradient = linear_fill(&shape);
+    assert!((gradient.start[0] - 3.0).abs() < 0.001);
+    assert!((gradient.start[1] - 5.0).abs() < 0.001);
+    assert!((gradient.end[0] - 9.0).abs() < 0.001);
+    assert!((gradient.end[1] - 11.0).abs() < 0.001);
+    assert_eq!(
+        gradient.spread,
+        warpscript::processing::shape::SpreadMethod::Reflect
+    );
+    assert_eq!(gradient.stops.len(), 2);
+    assert_eq!(channels(gradient.stops[0].color).1, 255);
+    assert_eq!(channels(gradient.stops[1].color).3, 255);
+}
+
+#[test]
+fn linear_gradient_href_chains_apply_local_values_and_replace_inherited_transform() {
+    let shape = svg::parse(
+        r##"<svg width="10" height="10"><defs><linearGradient id="base" gradientUnits="userSpaceOnUse" x1="10%" x2="90%" gradientTransform="translate(10 10)" spreadMethod="reflect"><stop stop-color="red"/></linearGradient><linearGradient id="middle" xlink:href="#base" x2="60%" gradientTransform="translate(1 2)" spreadMethod="repeat"/><linearGradient id="other" gradientUnits="userSpaceOnUse" x1="80%"><stop stop-color="blue"/></linearGradient><linearGradient id="child" href="#middle" xlink:href="#other" x1="20%"/></defs><rect width="10" height="10" fill="url(#child)"/></svg>"##,
+    )
+    .expect("the gradient chain should parse");
+    let gradient = linear_fill(&shape);
+    assert!((gradient.start[0] - 3.0).abs() < 0.001);
+    assert!((gradient.start[1] - 2.0).abs() < 0.001);
+    assert!((gradient.end[0] - 7.0).abs() < 0.001);
+    assert!((gradient.end[1] - 2.0).abs() < 0.001);
+    assert_eq!(
+        gradient.spread,
+        warpscript::processing::shape::SpreadMethod::Repeat
+    );
+    assert_eq!(gradient.stops.len(), 1);
+    assert_eq!(channels(gradient.stops[0].color).1, 255);
+}
+
+#[test]
+fn local_gradient_stops_replace_templates_and_invalid_or_cyclic_links_fall_back_safely() {
+    let overridden = svg::parse(
+        r##"<svg width="8" height="1"><defs><linearGradient id="base"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><linearGradient id="child" href="#base" x2="50%"><desc>Local stops replace template stops</desc><stop stop-color="lime"/></linearGradient></defs><rect width="8" height="1" fill="url(#child)"/></svg>"##,
+    )
+    .expect("the local-stop gradient should parse");
+    let overridden_gradient = linear_fill(&overridden);
+    assert_eq!(overridden_gradient.stops.len(), 1);
+    assert_eq!(channels(overridden_gradient.stops[0].color).2, 255);
+    assert!((overridden_gradient.end[0] - 4.0).abs() < 0.001);
+
+    let cyclic = svg::parse(
+        r##"<svg width="8" height="1"><defs><linearGradient id="first" href="#second" x1="25%"><stop stop-color="red"/></linearGradient><linearGradient id="second" href="#first" x2="75%" spreadMethod="reflect"/></defs><rect width="8" height="1" fill="url(#first)"/></svg>"##,
+    )
+    .expect("a cyclic template chain should terminate and preserve local values");
+    let cyclic_gradient = linear_fill(&cyclic);
+    assert!((cyclic_gradient.start[0] - 2.0).abs() < 0.001);
+    assert!((cyclic_gradient.end[0] - 6.0).abs() < 0.001);
+    assert_eq!(
+        cyclic_gradient.spread,
+        warpscript::processing::shape::SpreadMethod::Reflect
+    );
+    assert_eq!(cyclic_gradient.stops.len(), 1);
+
+    let missing_template = svg::parse(
+        r##"<svg width="8" height="1"><defs><linearGradient id="local" href="#missing" x1="25%"><stop stop-color="lime"/></linearGradient></defs><rect width="8" height="1" fill="url(#local)"/></svg>"##,
+    )
+    .expect("a missing template target should leave local values usable");
+    let local_gradient = linear_fill(&missing_template);
+    assert!((local_gradient.start[0] - 2.0).abs() < 0.001);
+    assert_eq!(local_gradient.stops.len(), 1);
+    assert_eq!(channels(local_gradient.stops[0].color).2, 255);
+
+    let cross_type = svg::parse(
+        r##"<svg width="8" height="1"><defs><radialGradient id="radial"/><linearGradient id="local" href="#radial" x1="25%"><stop stop-color="lime"/></linearGradient></defs><rect width="8" height="1" fill="url(#local)"/></svg>"##,
+    )
+    .expect("unsupported cross-type inheritance should leave local values usable");
+    let cross_type_gradient = linear_fill(&cross_type);
+    assert!((cross_type_gradient.start[0] - 2.0).abs() < 0.001);
+    assert_eq!(cross_type_gradient.stops.len(), 1);
+}
+
+#[test]
 fn malformed_linear_gradient_attributes_are_typed_errors() {
     let error = svg::parse(
         r#"<svg width="1" height="1"><defs><linearGradient id="g" spreadMethod="clamp"/></defs><rect width="1" height="1" fill="url(#g)"/></svg>"#,

@@ -346,6 +346,19 @@ enum GradientUnits {
 
 #[derive(Clone, Debug)]
 struct LinearGradientDefinition {
+    x1: Option<GradientCoordinate>,
+    y1: Option<GradientCoordinate>,
+    x2: Option<GradientCoordinate>,
+    y2: Option<GradientCoordinate>,
+    units: Option<GradientUnits>,
+    transform: Option<Transform>,
+    stops: Option<Vec<GradientStop>>,
+    spread: Option<SpreadMethod>,
+    href: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedLinearGradientDefinition {
     x1: GradientCoordinate,
     y1: GradientCoordinate,
     x2: GradientCoordinate,
@@ -392,109 +405,83 @@ fn collect_gradient_definitions(
     Ok(())
 }
 
-/// The linear gradient attributes and its stops.
+/// The local linear-gradient attributes and stops, retaining omissions for template inheritance.
 fn linear_gradient_definition(element: &Element) -> Result<LinearGradientDefinition> {
-    let units = match element
-        .attribute("gradientUnits")
-        .unwrap_or("objectBoundingBox")
-    {
-        "objectBoundingBox" => GradientUnits::ObjectBoundingBox,
-        "userSpaceOnUse" => GradientUnits::UserSpaceOnUse,
-        _ => {
+    let units = match element.attribute("gradientUnits") {
+        Some("objectBoundingBox") => Some(GradientUnits::ObjectBoundingBox),
+        Some("userSpaceOnUse") => Some(GradientUnits::UserSpaceOnUse),
+        Some(_) => {
             return Err(failure(SvgError::Malformed {
                 attribute: "gradientUnits",
                 reason: "the gradient units are not supported",
             }));
         }
+        None => None,
     };
-    let transform = match element.attribute("gradientTransform") {
-        Some(text) => parse_transform_list(text)?,
-        None => Transform::identity(),
-    };
-    let spread = match element.attribute("spreadMethod").unwrap_or("pad") {
-        "pad" => SpreadMethod::Pad,
-        "repeat" => SpreadMethod::Repeat,
-        "reflect" => SpreadMethod::Reflect,
-        _ => {
+    let transform = element
+        .attribute("gradientTransform")
+        .map(parse_transform_list)
+        .transpose()?;
+    let spread = match element.attribute("spreadMethod") {
+        Some("pad") => Some(SpreadMethod::Pad),
+        Some("repeat") => Some(SpreadMethod::Repeat),
+        Some("reflect") => Some(SpreadMethod::Reflect),
+        Some(_) => {
             return Err(failure(SvgError::Malformed {
                 attribute: "spreadMethod",
                 reason: "the spread method is not supported",
             }));
         }
+        None => None,
     };
-    let x1 = gradient_coordinate(
-        element,
-        "x1",
-        GradientCoordinate {
-            value: 0.0,
-            percentage: true,
-        },
-    )?;
-    let y1 = gradient_coordinate(
-        element,
-        "y1",
-        GradientCoordinate {
-            value: 0.0,
-            percentage: true,
-        },
-    )?;
-    let x2 = gradient_coordinate(
-        element,
-        "x2",
-        GradientCoordinate {
-            value: 1.0,
-            percentage: true,
-        },
-    )?;
-    let y2 = gradient_coordinate(
-        element,
-        "y2",
-        GradientCoordinate {
-            value: 0.0,
-            percentage: true,
-        },
-    )?;
+    let href = element
+        .attribute("href")
+        .or_else(|| element.attribute("xlink:href"))
+        .map(str::to_owned);
     let stops = gradient_stops(element)?;
     Ok(LinearGradientDefinition {
-        x1,
-        y1,
-        x2,
-        y2,
+        x1: gradient_coordinate(element, "x1")?,
+        y1: gradient_coordinate(element, "y1")?,
+        x2: gradient_coordinate(element, "x2")?,
+        y2: gradient_coordinate(element, "y2")?,
         units,
         transform,
         stops,
         spread,
+        href,
     })
 }
 
-/// Read one optional gradient coordinate, preserving whether it was written as a percentage.
+/// Read one optional coordinate, preserving whether it was written as a percentage.
 fn gradient_coordinate(
     element: &Element,
     attribute: &'static str,
-    default: GradientCoordinate,
-) -> Result<GradientCoordinate> {
+) -> Result<Option<GradientCoordinate>> {
     match element.attribute(attribute) {
         Some(text) => {
             let trimmed = text.trim();
             if let Some(percent) = trimmed.strip_suffix('%') {
-                Ok(GradientCoordinate {
+                Ok(Some(GradientCoordinate {
                     value: finite(number(attribute, percent)? / 100.0)?,
                     percentage: true,
-                })
+                }))
             } else {
                 let value = trimmed.strip_suffix("px").unwrap_or(trimmed);
-                Ok(GradientCoordinate {
+                Ok(Some(GradientCoordinate {
                     value: number(attribute, value)?,
                     percentage: false,
-                })
+                }))
             }
         }
-        None => Ok(default),
+        None => Ok(None),
     }
 }
 
-/// Read and order the color stops of a gradient.
-fn gradient_stops(element: &Element) -> Result<Vec<GradientStop>> {
+/// Read and order local color stops, if the gradient has any stop children.
+fn gradient_stops(element: &Element) -> Result<Option<Vec<GradientStop>>> {
+    if !element.children.iter().any(|child| child.name == "stop") {
+        return Ok(None);
+    }
     let mut stops = Vec::new();
     let mut previous_offset = 0.0_f32;
     for child in &element.children {
@@ -539,7 +526,7 @@ fn gradient_stops(element: &Element) -> Result<Vec<GradientStop>> {
         });
         previous_offset = offset.clamp(previous_offset, 1.0);
     }
-    Ok(stops)
+    Ok(Some(stops))
 }
 
 /// A fraction expressed as a number or percentage.
@@ -875,9 +862,23 @@ fn resolved_fill(
                 .get(id)
                 .ok_or_else(|| failure(SvgError::MissingGradient { id: id.clone() }))?;
             match definition {
-                GradientDefinition::Linear(linear) => Ok(Some(Fill::LinearGradient(
-                    resolve_linear_gradient(linear, outline, transform, viewport)?,
-                ))),
+                GradientDefinition::Linear(_) => {
+                    let resolved_definition =
+                        resolve_gradient_definition(id, definitions, &mut Vec::new()).ok_or_else(
+                            || {
+                                failure(SvgError::Malformed {
+                                    attribute: "fill",
+                                    reason: "the gradient template is not supported",
+                                })
+                            },
+                        )?;
+                    Ok(Some(Fill::LinearGradient(resolve_linear_gradient(
+                        &resolved_definition,
+                        outline,
+                        transform,
+                        viewport,
+                    )?)))
+                }
                 GradientDefinition::Unsupported => Err(failure(SvgError::Malformed {
                     attribute: "fill",
                     reason: "radial gradients are not supported",
@@ -888,9 +889,89 @@ fn resolved_fill(
     }
 }
 
+/// Resolve a linear-gradient template chain, stopping at invalid or cyclic references.
+fn resolve_gradient_definition(
+    id: &str,
+    definitions: &HashMap<String, GradientDefinition>,
+    resolving: &mut Vec<String>,
+) -> Option<ResolvedLinearGradientDefinition> {
+    if resolving.iter().any(|active_id| active_id == id) {
+        return None;
+    }
+    let Some(GradientDefinition::Linear(definition)) = definitions.get(id) else {
+        return None;
+    };
+    resolving.push(id.to_owned());
+    let inherited = definition
+        .href
+        .as_deref()
+        .and_then(local_gradient_reference)
+        .and_then(|referenced_id| {
+            resolve_gradient_definition(referenced_id, definitions, resolving)
+        });
+    resolving.pop();
+
+    let mut resolved = inherited.unwrap_or(ResolvedLinearGradientDefinition {
+        x1: GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+        y1: GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+        x2: GradientCoordinate {
+            value: 1.0,
+            percentage: true,
+        },
+        y2: GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+        units: GradientUnits::ObjectBoundingBox,
+        transform: Transform::identity(),
+        stops: Vec::new(),
+        spread: SpreadMethod::Pad,
+    });
+    if let Some(x1) = definition.x1 {
+        resolved.x1 = x1;
+    }
+    if let Some(y1) = definition.y1 {
+        resolved.y1 = y1;
+    }
+    if let Some(x2) = definition.x2 {
+        resolved.x2 = x2;
+    }
+    if let Some(y2) = definition.y2 {
+        resolved.y2 = y2;
+    }
+    if let Some(units) = definition.units {
+        resolved.units = units;
+    }
+    if let Some(transform) = definition.transform {
+        resolved.transform = transform;
+    }
+    if let Some(stops) = &definition.stops {
+        resolved.stops.clone_from(stops);
+    }
+    if let Some(spread) = definition.spread {
+        resolved.spread = spread;
+    }
+    Some(resolved)
+}
+
+/// A local fragment reference supported by this SVG reader.
+fn local_gradient_reference(href: &str) -> Option<&str> {
+    let id = href.strip_prefix('#')?;
+    if id.is_empty() || id.contains('#') {
+        return None;
+    }
+    Some(id)
+}
+
 /// Resolve a linear gradient's coordinates into the shape's coordinate space.
 fn resolve_linear_gradient(
-    definition: &LinearGradientDefinition,
+    definition: &ResolvedLinearGradientDefinition,
     outline: &Outline,
     element_transform: &Transform,
     viewport: [f32; 4],
