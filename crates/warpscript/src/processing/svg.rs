@@ -5,8 +5,8 @@
 //! `fill`, `stroke` and `stroke-width` from presentation attributes or inline `style` declarations,
 //! inherited from the groups around it, with SVG's defaults: a black fill and no stroke.
 //!
-//! SVG affine transforms are applied through groups. Linear gradients are sampled per pixel;
-//! radial gradients are not yet supported (see `DIVERGENCES.md`).
+//! SVG affine transforms are applied through groups. Linear and radial gradients are sampled per
+//! pixel (see `DIVERGENCES.md`).
 
 use std::collections::HashMap;
 
@@ -17,7 +17,9 @@ use super::geometry::Transform;
 use super::path::Subpath;
 use super::primitive;
 use super::recording::two_thirds_toward;
-use super::shape::{Fill, GradientStop, LinearGradient, Piece, Shape, SpreadMethod, map_outline};
+use super::shape::{
+    Fill, GradientStop, LinearGradient, Piece, RadialGradient, Shape, SpreadMethod, map_outline,
+};
 use crate::error::processing::ProcessingError;
 use crate::error::{Error, Result};
 
@@ -113,9 +115,13 @@ pub fn parse(text: &str) -> Result<Shape> {
         let view_transform = Transform::scale(scale.0, scale.1, 1.0);
         for piece in &mut pieces {
             piece.outline = map_outline(&piece.outline, scale, origin)?;
-            if let Some(Fill::LinearGradient(gradient)) = &mut piece.fill {
-                gradient.start = map_view_point(gradient.start, scale, origin)?;
-                gradient.end = map_view_point(gradient.end, scale, origin)?;
+            match &mut piece.fill {
+                Some(Fill::LinearGradient(gradient)) => {
+                    gradient.start = map_view_point(gradient.start, scale, origin)?;
+                    gradient.end = map_view_point(gradient.end, scale, origin)?;
+                }
+                Some(Fill::RadialGradient(gradient)) => gradient.map_view_box(scale, origin)?,
+                Some(Fill::Solid(_)) | None => {}
             }
             if piece.stroke.is_some() {
                 piece.stroke_weight = finite(piece.stroke_weight * view_transform.plane_scale()?)?;
@@ -345,11 +351,7 @@ enum GradientUnits {
 }
 
 #[derive(Clone, Debug)]
-struct LinearGradientDefinition {
-    x1: Option<GradientCoordinate>,
-    y1: Option<GradientCoordinate>,
-    x2: Option<GradientCoordinate>,
-    y2: Option<GradientCoordinate>,
+struct GradientAttributes {
     units: Option<GradientUnits>,
     transform: Option<Transform>,
     stops: Option<Vec<GradientStop>>,
@@ -358,11 +360,27 @@ struct LinearGradientDefinition {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedLinearGradientDefinition {
-    x1: GradientCoordinate,
-    y1: GradientCoordinate,
-    x2: GradientCoordinate,
-    y2: GradientCoordinate,
+struct LinearGradientDefinition {
+    attributes: GradientAttributes,
+    x1: Option<GradientCoordinate>,
+    y1: Option<GradientCoordinate>,
+    x2: Option<GradientCoordinate>,
+    y2: Option<GradientCoordinate>,
+}
+
+#[derive(Clone, Debug)]
+struct RadialGradientDefinition {
+    attributes: GradientAttributes,
+    cx: Option<GradientCoordinate>,
+    cy: Option<GradientCoordinate>,
+    radius: Option<GradientCoordinate>,
+    fx: Option<GradientCoordinate>,
+    fy: Option<GradientCoordinate>,
+    focal_radius: Option<GradientCoordinate>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedGradientAttributes {
     units: GradientUnits,
     transform: Transform,
     stops: Vec<GradientStop>,
@@ -370,9 +388,53 @@ struct ResolvedLinearGradientDefinition {
 }
 
 #[derive(Clone, Debug)]
+struct ResolvedLinearGradientDefinition {
+    attributes: ResolvedGradientAttributes,
+    x1: GradientCoordinate,
+    y1: GradientCoordinate,
+    x2: GradientCoordinate,
+    y2: GradientCoordinate,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedRadialGradientDefinition {
+    attributes: ResolvedGradientAttributes,
+    cx: GradientCoordinate,
+    cy: GradientCoordinate,
+    radius: GradientCoordinate,
+    fx: Option<GradientCoordinate>,
+    fy: Option<GradientCoordinate>,
+    focal_radius: GradientCoordinate,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LinearGradientGeometry {
+    x1: GradientCoordinate,
+    y1: GradientCoordinate,
+    x2: GradientCoordinate,
+    y2: GradientCoordinate,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RadialGradientGeometry {
+    cx: GradientCoordinate,
+    cy: GradientCoordinate,
+    radius: GradientCoordinate,
+    fx: Option<GradientCoordinate>,
+    fy: Option<GradientCoordinate>,
+    focal_radius: GradientCoordinate,
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedGradientDefinition {
+    Linear(ResolvedLinearGradientDefinition),
+    Radial(ResolvedRadialGradientDefinition),
+}
+
+#[derive(Clone, Debug)]
 enum GradientDefinition {
     Linear(LinearGradientDefinition),
-    Unsupported,
+    Radial(RadialGradientDefinition),
 }
 
 /// The gradient definitions indexed by their SVG `id` attributes.
@@ -392,7 +454,9 @@ fn collect_gradient_definitions(
             "linearGradient" => Some(GradientDefinition::Linear(linear_gradient_definition(
                 element,
             )?)),
-            "radialGradient" => Some(GradientDefinition::Unsupported),
+            "radialGradient" => Some(GradientDefinition::Radial(radial_gradient_definition(
+                element,
+            )?)),
             _ => None,
         };
         if let Some(definition) = definition {
@@ -407,6 +471,30 @@ fn collect_gradient_definitions(
 
 /// The local linear-gradient attributes and stops, retaining omissions for template inheritance.
 fn linear_gradient_definition(element: &Element) -> Result<LinearGradientDefinition> {
+    Ok(LinearGradientDefinition {
+        attributes: gradient_attributes(element)?,
+        x1: gradient_coordinate(element, "x1")?,
+        y1: gradient_coordinate(element, "y1")?,
+        x2: gradient_coordinate(element, "x2")?,
+        y2: gradient_coordinate(element, "y2")?,
+    })
+}
+
+/// The local radial-gradient attributes and stops, retaining omissions for template inheritance.
+fn radial_gradient_definition(element: &Element) -> Result<RadialGradientDefinition> {
+    Ok(RadialGradientDefinition {
+        attributes: gradient_attributes(element)?,
+        cx: gradient_coordinate(element, "cx")?,
+        cy: gradient_coordinate(element, "cy")?,
+        radius: nonnegative_gradient_coordinate(element, "r")?,
+        fx: gradient_coordinate(element, "fx")?,
+        fy: gradient_coordinate(element, "fy")?,
+        focal_radius: nonnegative_gradient_coordinate(element, "fr")?,
+    })
+}
+
+/// Shared attributes of either gradient type, preserving omissions for template inheritance.
+fn gradient_attributes(element: &Element) -> Result<GradientAttributes> {
     let units = match element.attribute("gradientUnits") {
         Some("objectBoundingBox") => Some(GradientUnits::ObjectBoundingBox),
         Some("userSpaceOnUse") => Some(GradientUnits::UserSpaceOnUse),
@@ -434,22 +522,31 @@ fn linear_gradient_definition(element: &Element) -> Result<LinearGradientDefinit
         }
         None => None,
     };
-    let href = element
-        .attribute("href")
-        .or_else(|| element.attribute("xlink:href"))
-        .map(str::to_owned);
-    let stops = gradient_stops(element)?;
-    Ok(LinearGradientDefinition {
-        x1: gradient_coordinate(element, "x1")?,
-        y1: gradient_coordinate(element, "y1")?,
-        x2: gradient_coordinate(element, "x2")?,
-        y2: gradient_coordinate(element, "y2")?,
+    Ok(GradientAttributes {
         units,
         transform,
-        stops,
+        stops: gradient_stops(element)?,
         spread,
-        href,
+        href: element
+            .attribute("href")
+            .or_else(|| element.attribute("xlink:href"))
+            .map(str::to_owned),
     })
+}
+
+/// Read a radial radius and reject negative SVG length values.
+fn nonnegative_gradient_coordinate(
+    element: &Element,
+    attribute: &'static str,
+) -> Result<Option<GradientCoordinate>> {
+    let coordinate = gradient_coordinate(element, attribute)?;
+    if coordinate.is_some_and(|value| value.value < 0.0) {
+        return Err(failure(SvgError::Malformed {
+            attribute,
+            reason: "a radial-gradient radius cannot be negative",
+        }));
+    }
+    Ok(coordinate)
 }
 
 /// Read one optional coordinate, preserving whether it was written as a percentage.
@@ -858,60 +955,114 @@ fn resolved_fill(
     match source {
         Some(FillSource::Solid(color)) => Ok(Some(Fill::Solid(*color))),
         Some(FillSource::Gradient(id)) => {
-            let definition = definitions
-                .get(id)
-                .ok_or_else(|| failure(SvgError::MissingGradient { id: id.clone() }))?;
+            if !definitions.contains_key(id) {
+                return Err(failure(SvgError::MissingGradient { id: id.clone() }));
+            }
+            let definition = resolve_gradient_definition(id, definitions, &mut Vec::new())
+                .ok_or_else(|| {
+                    failure(SvgError::Malformed {
+                        attribute: "fill",
+                        reason: "the gradient template is not supported",
+                    })
+                })?;
             match definition {
-                GradientDefinition::Linear(_) => {
-                    let resolved_definition =
-                        resolve_gradient_definition(id, definitions, &mut Vec::new()).ok_or_else(
-                            || {
-                                failure(SvgError::Malformed {
-                                    attribute: "fill",
-                                    reason: "the gradient template is not supported",
-                                })
-                            },
-                        )?;
-                    Ok(Some(Fill::LinearGradient(resolve_linear_gradient(
-                        &resolved_definition,
-                        outline,
-                        transform,
-                        viewport,
-                    )?)))
-                }
-                GradientDefinition::Unsupported => Err(failure(SvgError::Malformed {
-                    attribute: "fill",
-                    reason: "radial gradients are not supported",
-                })),
+                ResolvedGradientDefinition::Linear(definition) => Ok(Some(Fill::LinearGradient(
+                    resolve_linear_gradient(&definition, outline, transform, viewport)?,
+                ))),
+                ResolvedGradientDefinition::Radial(definition) => Ok(Some(Fill::RadialGradient(
+                    resolve_radial_gradient(&definition, outline, transform, viewport)?,
+                ))),
             }
         }
         None => Ok(None),
     }
 }
 
-/// Resolve a linear-gradient template chain, stopping at invalid or cyclic references.
+/// Resolve a gradient template chain. Shared attributes inherit across types; geometry inherits
+/// from the nearest template of the same type. Invalid, external, and cyclic references stop at
+/// the last usable template rather than invalidating local values.
 fn resolve_gradient_definition(
     id: &str,
     definitions: &HashMap<String, GradientDefinition>,
     resolving: &mut Vec<String>,
-) -> Option<ResolvedLinearGradientDefinition> {
+) -> Option<ResolvedGradientDefinition> {
+    let definition = definitions.get(id)?;
+    let attributes = resolve_shared_gradient_attributes(id, definitions, resolving)?;
+    match definition {
+        GradientDefinition::Linear(_) => {
+            let linear_geometry = resolve_linear_geometry(id, definitions, &mut Vec::new())?;
+            Some(ResolvedGradientDefinition::Linear(
+                ResolvedLinearGradientDefinition {
+                    attributes,
+                    x1: linear_geometry.x1,
+                    y1: linear_geometry.y1,
+                    x2: linear_geometry.x2,
+                    y2: linear_geometry.y2,
+                },
+            ))
+        }
+        GradientDefinition::Radial(_) => {
+            let radial_geometry = resolve_radial_geometry(id, definitions, &mut Vec::new())?;
+            Some(ResolvedGradientDefinition::Radial(
+                ResolvedRadialGradientDefinition {
+                    attributes,
+                    cx: radial_geometry.cx,
+                    cy: radial_geometry.cy,
+                    radius: radial_geometry.radius,
+                    fx: radial_geometry.fx,
+                    fy: radial_geometry.fy,
+                    focal_radius: radial_geometry.focal_radius,
+                },
+            ))
+        }
+    }
+}
+
+/// Resolve shared gradient attributes and stops across any href template types.
+fn resolve_shared_gradient_attributes(
+    id: &str,
+    definitions: &HashMap<String, GradientDefinition>,
+    resolving: &mut Vec<String>,
+) -> Option<ResolvedGradientAttributes> {
     if resolving.iter().any(|active_id| active_id == id) {
         return None;
     }
-    let Some(GradientDefinition::Linear(definition)) = definitions.get(id) else {
-        return None;
-    };
+    let definition = definitions.get(id)?;
     resolving.push(id.to_owned());
     let inherited = definition
+        .attributes()
         .href
         .as_deref()
         .and_then(local_gradient_reference)
         .and_then(|referenced_id| {
-            resolve_gradient_definition(referenced_id, definitions, resolving)
+            resolve_shared_gradient_attributes(referenced_id, definitions, resolving)
         });
     resolving.pop();
+    Some(merge_gradient_attributes(
+        definition.attributes(),
+        inherited.as_ref(),
+    ))
+}
 
-    let mut resolved = inherited.unwrap_or(ResolvedLinearGradientDefinition {
+/// Resolve linear coordinates through a template chain, skipping radial templates.
+fn resolve_linear_geometry(
+    id: &str,
+    definitions: &HashMap<String, GradientDefinition>,
+    resolving: &mut Vec<String>,
+) -> Option<LinearGradientGeometry> {
+    if resolving.iter().any(|active_id| active_id == id) {
+        return None;
+    }
+    let definition = definitions.get(id)?;
+    resolving.push(id.to_owned());
+    let inherited = definition
+        .attributes()
+        .href
+        .as_deref()
+        .and_then(local_gradient_reference)
+        .and_then(|referenced_id| resolve_linear_geometry(referenced_id, definitions, resolving));
+    resolving.pop();
+    let mut coordinates = inherited.unwrap_or(LinearGradientGeometry {
         x1: GradientCoordinate {
             value: 0.0,
             percentage: true,
@@ -928,36 +1079,119 @@ fn resolve_gradient_definition(
             value: 0.0,
             percentage: true,
         },
+    });
+    if let GradientDefinition::Linear(local) = definition {
+        if let Some(x1) = local.x1 {
+            coordinates.x1 = x1;
+        }
+        if let Some(y1) = local.y1 {
+            coordinates.y1 = y1;
+        }
+        if let Some(x2) = local.x2 {
+            coordinates.x2 = x2;
+        }
+        if let Some(y2) = local.y2 {
+            coordinates.y2 = y2;
+        }
+    }
+    Some(coordinates)
+}
+
+/// Resolve radial coordinates through a template chain, skipping linear templates.
+fn resolve_radial_geometry(
+    id: &str,
+    definitions: &HashMap<String, GradientDefinition>,
+    resolving: &mut Vec<String>,
+) -> Option<RadialGradientGeometry> {
+    if resolving.iter().any(|active_id| active_id == id) {
+        return None;
+    }
+    let definition = definitions.get(id)?;
+    resolving.push(id.to_owned());
+    let inherited = definition
+        .attributes()
+        .href
+        .as_deref()
+        .and_then(local_gradient_reference)
+        .and_then(|referenced_id| resolve_radial_geometry(referenced_id, definitions, resolving));
+    resolving.pop();
+    let mut coordinates = inherited.unwrap_or(RadialGradientGeometry {
+        cx: GradientCoordinate {
+            value: 0.5,
+            percentage: true,
+        },
+        cy: GradientCoordinate {
+            value: 0.5,
+            percentage: true,
+        },
+        radius: GradientCoordinate {
+            value: 0.5,
+            percentage: true,
+        },
+        fx: None,
+        fy: None,
+        focal_radius: GradientCoordinate {
+            value: 0.0,
+            percentage: true,
+        },
+    });
+    if let GradientDefinition::Radial(local) = definition {
+        if let Some(cx) = local.cx {
+            coordinates.cx = cx;
+        }
+        if let Some(cy) = local.cy {
+            coordinates.cy = cy;
+        }
+        if let Some(radius) = local.radius {
+            coordinates.radius = radius;
+        }
+        if let Some(fx) = local.fx {
+            coordinates.fx = Some(fx);
+        }
+        if let Some(fy) = local.fy {
+            coordinates.fy = Some(fy);
+        }
+        if let Some(focal_radius) = local.focal_radius {
+            coordinates.focal_radius = focal_radius;
+        }
+    }
+    Some(coordinates)
+}
+
+impl GradientDefinition {
+    /// Shared attributes regardless of gradient geometry.
+    fn attributes(&self) -> &GradientAttributes {
+        match self {
+            GradientDefinition::Linear(definition) => &definition.attributes,
+            GradientDefinition::Radial(definition) => &definition.attributes,
+        }
+    }
+}
+
+/// Apply local shared attributes over inherited values or SVG defaults.
+fn merge_gradient_attributes(
+    local: &GradientAttributes,
+    inherited: Option<&ResolvedGradientAttributes>,
+) -> ResolvedGradientAttributes {
+    let mut resolved = inherited.cloned().unwrap_or(ResolvedGradientAttributes {
         units: GradientUnits::ObjectBoundingBox,
         transform: Transform::identity(),
         stops: Vec::new(),
         spread: SpreadMethod::Pad,
     });
-    if let Some(x1) = definition.x1 {
-        resolved.x1 = x1;
-    }
-    if let Some(y1) = definition.y1 {
-        resolved.y1 = y1;
-    }
-    if let Some(x2) = definition.x2 {
-        resolved.x2 = x2;
-    }
-    if let Some(y2) = definition.y2 {
-        resolved.y2 = y2;
-    }
-    if let Some(units) = definition.units {
+    if let Some(units) = local.units {
         resolved.units = units;
     }
-    if let Some(transform) = definition.transform {
+    if let Some(transform) = local.transform {
         resolved.transform = transform;
     }
-    if let Some(stops) = &definition.stops {
+    if let Some(stops) = &local.stops {
         resolved.stops.clone_from(stops);
     }
-    if let Some(spread) = definition.spread {
+    if let Some(spread) = local.spread {
         resolved.spread = spread;
     }
-    Some(resolved)
+    resolved
 }
 
 /// A local fragment reference supported by this SVG reader.
@@ -977,7 +1211,7 @@ fn resolve_linear_gradient(
     viewport: [f32; 4],
 ) -> Result<LinearGradient> {
     let (bounds_min, bounds_max) = outline_bounds(outline);
-    let (gradient_transform, start, end) = match definition.units {
+    let (gradient_transform, start, end) = match definition.attributes.units {
         GradientUnits::ObjectBoundingBox => {
             let bounds_transform = Transform::from_2d_matrix([
                 finite(bounds_max[0] - bounds_min[0])?,
@@ -988,13 +1222,13 @@ fn resolve_linear_gradient(
                 bounds_min[1],
             ]);
             (
-                bounds_transform.then(&definition.transform)?,
+                bounds_transform.then(&definition.attributes.transform)?,
                 [definition.x1.value, definition.y1.value],
                 [definition.x2.value, definition.y2.value],
             )
         }
         GradientUnits::UserSpaceOnUse => (
-            definition.transform,
+            definition.attributes.transform,
             [
                 user_space_coordinate(definition.x1, viewport[0], viewport[2])?,
                 user_space_coordinate(definition.y1, viewport[1], viewport[3])?,
@@ -1011,9 +1245,98 @@ fn resolve_linear_gradient(
     Ok(LinearGradient {
         start: [transformed_start[0], transformed_start[1]],
         end: [transformed_end[0], transformed_end[1]],
-        stops: definition.stops.clone(),
-        spread: definition.spread,
+        stops: definition.attributes.stops.clone(),
+        spread: definition.attributes.spread,
     })
+}
+
+/// Resolve a radial gradient into its gradient space, retaining an inverse map for raster samples.
+fn resolve_radial_gradient(
+    definition: &ResolvedRadialGradientDefinition,
+    outline: &Outline,
+    element_transform: &Transform,
+    viewport: [f32; 4],
+) -> Result<RadialGradient> {
+    let (bounds_min, bounds_max) = outline_bounds(outline);
+    let (gradient_transform, center, focus, radius, focal_radius) =
+        match definition.attributes.units {
+            GradientUnits::ObjectBoundingBox => {
+                let bounds_transform = Transform::from_2d_matrix([
+                    finite(bounds_max[0] - bounds_min[0])?,
+                    0.0,
+                    0.0,
+                    finite(bounds_max[1] - bounds_min[1])?,
+                    bounds_min[0],
+                    bounds_min[1],
+                ]);
+                (
+                    bounds_transform.then(&definition.attributes.transform)?,
+                    [definition.cx.value, definition.cy.value],
+                    [
+                        definition.fx.unwrap_or(definition.cx).value,
+                        definition.fy.unwrap_or(definition.cy).value,
+                    ],
+                    definition.radius.value,
+                    definition.focal_radius.value,
+                )
+            }
+            GradientUnits::UserSpaceOnUse => {
+                let radius_scale = user_space_radius_scale(viewport)?;
+                (
+                    definition.attributes.transform,
+                    [
+                        user_space_coordinate(definition.cx, viewport[0], viewport[2])?,
+                        user_space_coordinate(definition.cy, viewport[1], viewport[3])?,
+                    ],
+                    [
+                        user_space_coordinate(
+                            definition.fx.unwrap_or(definition.cx),
+                            viewport[0],
+                            viewport[2],
+                        )?,
+                        user_space_coordinate(
+                            definition.fy.unwrap_or(definition.cy),
+                            viewport[1],
+                            viewport[3],
+                        )?,
+                    ],
+                    gradient_length(definition.radius, radius_scale)?,
+                    gradient_length(definition.focal_radius, radius_scale)?,
+                )
+            }
+        };
+    let shape_transform = element_transform.then(&gradient_transform)?;
+    let inverse_transform = shape_transform.inverse_plane()?.ok_or_else(|| {
+        failure(SvgError::Malformed {
+            attribute: "fill",
+            reason: "the radial-gradient transform is not invertible",
+        })
+    })?;
+    Ok(RadialGradient {
+        center,
+        focus,
+        radius,
+        focal_radius,
+        stops: definition.attributes.stops.clone(),
+        spread: definition.attributes.spread,
+        inverse_transform,
+    })
+}
+
+/// The SVG normalized viewport diagonal used for user-space radial radius percentages.
+fn user_space_radius_scale(viewport: [f32; 4]) -> Result<f32> {
+    let width_squared = finite(viewport[2] * viewport[2])?;
+    let height_squared = finite(viewport[3] * viewport[3])?;
+    finite(finite(finite(width_squared + height_squared)? / 2.0)?.sqrt())
+}
+
+/// Convert a length whose percentage is relative to a gradient's normalized diagonal.
+fn gradient_length(coordinate: GradientCoordinate, percentage_scale: f32) -> Result<f32> {
+    if coordinate.percentage {
+        finite(coordinate.value * percentage_scale)
+    } else {
+        Ok(coordinate.value)
+    }
 }
 
 /// Bounds of the geometry before its element transforms.

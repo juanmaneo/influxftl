@@ -1554,15 +1554,16 @@ oracle; the points below differ from Warp 10, or are not checked on the oracle.
   resolution, so exact point parity is not claimed. SVG `matrix`, `translate`, `scale`, `rotate`
   (with or without a pivot), `skewX` and `skewY` transforms are composed through groups; stroke
   widths follow their geometric-mean scale because the renderer represents stroke width as a
-  scalar. Linear gradients support object-bounding-box and user-space coordinates, gradient and
-  element transforms, alpha stops, `pad`, `repeat` and `reflect` spread methods, and local linear
-  gradient `href` / `xlink:href` inheritance. Cyclic, missing, external, and non-linear template
-  references fall back to the gradient's local values and defaults; cross-type inheritance is not
-  implemented. Radial gradients are not supported and a radial-gradient fill is refused. Gradient
-  rasterisation samples pixel centres without anti-aliasing, so edge and colour rounding may differ
-  from Java2D. A malformed document (an unclosed construct, a missing or unpaired number, a command
-  with too few numbers, a second root) is refused. These malformed cases are not compared on the
-  oracle.
+  scalar. Linear and radial gradients support object-bounding-box and user-space coordinates,
+  gradient and element transforms, alpha stops, and `pad`, `repeat` and `reflect` spread methods.
+  Radial gradients support focal centres and focal radii; user-space radius percentages use the
+  normalized viewport diagonal. Local `href` / `xlink:href` templates inherit shared attributes and
+  stops across gradient types, and geometry from templates of the matching type. Cyclic, missing,
+  external, and unsupported template targets leave local values and SVG defaults in effect. Negative radial radii
+  and singular radial transforms are refused. Gradient rasterisation samples pixel centres without
+  anti-aliasing, so edge and colour rounding may differ from Java2D. A malformed document (an
+  unclosed construct, a missing or unpaired number, a command with too few numbers, a second root)
+  is refused. These malformed cases are not compared on the oracle.
 - **`CORNERS` placement overflow.** See section 5.4: Warp 10 draws nothing for a `CORNERS` image
   whose corners overflow a float, and the port refuses it.
 

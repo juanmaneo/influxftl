@@ -8,7 +8,7 @@
 use super::Graphics;
 use super::finite;
 use super::path::{Coverage, Ring, Subpath, cover, disc, stroke_outline};
-use super::shape::LinearGradient;
+use super::shape::GradientPaint;
 use crate::error::Result;
 
 /// The geometry a drawing function produces, in the coordinates of the script.
@@ -80,7 +80,7 @@ impl Graphics {
     pub(super) fn draw_with_gradient(
         &mut self,
         outline: &Outline,
-        paint: Option<(&LinearGradient, [f32; 6])>,
+        paint: Option<(GradientPaint<'_>, [f32; 6])>,
     ) -> Result<()> {
         if let Some((gradient, inverse)) = paint {
             if !outline.fill.is_empty() {
@@ -169,7 +169,7 @@ impl Graphics {
     fn paint_gradient(
         &mut self,
         coverage: &Coverage,
-        gradient: &LinearGradient,
+        gradient: GradientPaint<'_>,
         inverse: [f32; 6],
     ) -> Result<()> {
         let (blend, clip, columns) = (self.style.blend, self.clip, self.image.width);

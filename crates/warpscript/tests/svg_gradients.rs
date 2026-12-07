@@ -1,6 +1,6 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 
-//! Public-API tests for SVG linear gradients.
+//! Public-API tests for SVG linear and radial gradients.
 
 // Test failures use `expect` and `panic` as assertions, per the repository's Rust test policy.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -9,7 +9,7 @@ use warpscript::Error;
 use warpscript::error::processing::ProcessingError;
 use warpscript::processing::Graphics;
 use warpscript::processing::image::channels;
-use warpscript::processing::shape::{Fill, LinearGradient, Placement, Shape};
+use warpscript::processing::shape::{Fill, LinearGradient, Placement, RadialGradient, Shape};
 use warpscript::processing::svg::{self, SvgError};
 
 fn draw(document: &str, canvas: (usize, usize), target_size: Option<(f32, f32)>) -> Vec<u32> {
@@ -35,12 +35,28 @@ fn linear_gradient(spread: &str) -> String {
     )
 }
 
+fn radial_gradient(spread: &str) -> String {
+    format!(
+        r##"<svg width="8" height="1"><defs><radialGradient id="g" r="25%" spreadMethod="{spread}"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></radialGradient></defs><rect width="8" height="1" fill="url(#g)"/></svg>"##
+    )
+}
+
 fn linear_fill(shape: &Shape) -> &LinearGradient {
     let Some(piece) = shape.pieces.first() else {
         panic!("the gradient rectangle should produce a piece");
     };
     let Some(Fill::LinearGradient(gradient)) = &piece.fill else {
         panic!("the rectangle should have a linear gradient fill");
+    };
+    gradient
+}
+
+fn radial_fill(shape: &Shape) -> &RadialGradient {
+    let Some(piece) = shape.pieces.first() else {
+        panic!("the gradient rectangle should produce a piece");
+    };
+    let Some(Fill::RadialGradient(gradient)) = &piece.fill else {
+        panic!("the rectangle should have a radial gradient fill");
     };
     gradient
 }
@@ -240,7 +256,7 @@ fn malformed_linear_gradient_attributes_are_typed_errors() {
 }
 
 #[test]
-fn missing_and_radial_gradient_references_are_typed_errors() {
+fn missing_gradient_references_remain_typed_errors() {
     let missing = svg::parse(
         r#"<svg width="1" height="1"><rect width="1" height="1" fill="url(#missing)"/></svg>"#,
     )
@@ -249,13 +265,122 @@ fn missing_and_radial_gradient_references_are_typed_errors() {
         missing,
         Error::Processing(ProcessingError::Svg(SvgError::MissingGradient { .. }))
     ));
+}
 
-    let radial = svg::parse(
-        r#"<svg width="1" height="1"><defs><radialGradient id="g"/></defs><rect width="1" height="1" fill="url(#g)"/></svg>"#,
+#[test]
+fn object_bounding_box_radial_gradient_uses_svg_defaults_and_samples_per_pixel() {
+    let document = r#"<svg width="8" height="8"><defs><radialGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="8" fill="url(#g)"/></svg>"#;
+    let shape = svg::parse(document).expect("the default radial gradient should parse");
+    let gradient = radial_fill(&shape);
+    assert_eq!(gradient.center, [0.5, 0.5]);
+    assert_eq!(gradient.focus, [0.5, 0.5]);
+    assert_eq!(gradient.radius, 0.5);
+    assert_eq!(gradient.focal_radius, 0.0);
+
+    let pixels = draw(document, (8, 8), None);
+    let center = channels(pixels[4 * 8 + 4]);
+    let edge = channels(pixels[4 * 8]);
+    assert!(center.1 > center.3, "the centre should be red-dominant");
+    assert!(edge.3 > edge.1, "the outer edge should be blue-dominant");
+}
+
+#[test]
+fn user_space_radial_percentages_use_the_viewport_diagonal_and_inherit_across_types() {
+    let shape = svg::parse(
+        r##"<svg width="8" height="4"><defs><radialGradient id="base" gradientUnits="userSpaceOnUse" cx="25%" cy="50%" r="40%" fx="10%" fy="50%" fr="5%" spreadMethod="reflect"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><linearGradient id="bridge" href="#base"/><radialGradient id="child" href="#bridge" cx="75%"/></defs><rect width="8" height="4" fill="url(#child)"/></svg>"##,
     )
-    .expect_err("an unsupported radial gradient should be refused");
+    .expect("radial geometry and common attributes should resolve through templates");
+    let gradient = radial_fill(&shape);
+    let radius_scale = 40.0_f32.sqrt();
+    assert_eq!(gradient.center, [6.0, 2.0]);
+    assert_eq!(gradient.focus, [0.8, 2.0]);
+    assert!((gradient.radius - radius_scale * 0.4).abs() < 0.001);
+    assert!((gradient.focal_radius - radius_scale * 0.05).abs() < 0.001);
+    assert_eq!(
+        gradient.spread,
+        warpscript::processing::shape::SpreadMethod::Reflect
+    );
+    assert_eq!(gradient.stops.len(), 2);
+}
+
+#[test]
+fn radial_repeat_and_reflect_apply_to_samples_beyond_the_outer_circle() {
+    let padded = draw(&radial_gradient("pad"), (8, 1), None);
+    let repeated = draw(&radial_gradient("repeat"), (8, 1), None);
+    let reflected = draw(&radial_gradient("reflect"), (8, 1), None);
+    assert_eq!(channels(padded[7]).2, 0, "pad should keep the last stop");
+    assert!(
+        channels(repeated[7]).3 > channels(repeated[7]).1,
+        "repeat should wrap the outer radial sample"
+    );
+    assert!(
+        channels(reflected[7]).1 > channels(reflected[7]).3,
+        "reflect should reverse the outer radial sample"
+    );
+}
+
+#[test]
+fn offset_focus_and_focal_radius_set_the_first_stop_region() {
+    let with_focal_radius = r#"<svg width="8" height="4"><defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="6" cy="2" r="4" fx="2" fy="2" fr="1"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="4" fill="url(#g)"/></svg>"#;
+    let without_focal_radius = r#"<svg width="8" height="4"><defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="6" cy="2" r="4" fx="2" fy="2"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="4" fill="url(#g)"/></svg>"#;
+    let shape = svg::parse(with_focal_radius).expect("the focal-circle gradient should parse");
+    let gradient = radial_fill(&shape);
+    assert_eq!(gradient.center, [6.0, 2.0]);
+    assert_eq!(gradient.focus, [2.0, 2.0]);
+    assert_eq!(gradient.focal_radius, 1.0);
+
+    let with_focal_pixels = draw(with_focal_radius, (8, 4), None);
+    let without_focal_pixels = draw(without_focal_radius, (8, 4), None);
+    let inside_focal_circle = 2 * 8 + 2;
+    assert_eq!(
+        with_focal_pixels[inside_focal_circle], 0xFFFF_0000,
+        "samples inside the focal circle should use the first stop"
+    );
+    assert_ne!(
+        without_focal_pixels[inside_focal_circle], with_focal_pixels[inside_focal_circle],
+        "a zero-radius focus should not create the focal-circle plateau"
+    );
+}
+
+#[test]
+fn radial_gradient_transform_and_view_box_preserve_sample_alignment() {
+    let transformed_gradient = r#"<svg width="8" height="8"><defs><radialGradient id="g" gradientTransform="translate(0.25 0)"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="8" fill="url(#g)"/></svg>"#;
+    let translated_geometry = r#"<svg width="8" height="8"><defs><radialGradient id="g" cx="75%"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="8" fill="url(#g)"/></svg>"#;
+    assert_eq!(
+        draw(transformed_gradient, (8, 8), None),
+        draw(translated_geometry, (8, 8), None),
+        "gradientTransform should move the radial field in object-bounding-box space"
+    );
+
+    let view_box = r#"<svg width="8" height="8" viewBox="0 0 4 4"><defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="2" cy="2" r="2"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="4" height="4" fill="url(#g)"/></svg>"#;
+    let direct_space = r#"<svg width="8" height="8"><defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="4" cy="4" r="4"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs><rect width="8" height="8" fill="url(#g)"/></svg>"#;
+    assert_eq!(
+        draw(view_box, (8, 8), None),
+        draw(direct_space, (8, 8), None),
+        "viewBox scaling should map the radial field and its geometry together"
+    );
+}
+
+#[test]
+fn radial_gradient_rejects_negative_radii_and_singular_transforms_with_typed_errors() {
+    let negative_radius = svg::parse(
+        r#"<svg width="1" height="1"><defs><radialGradient id="g" r="-1"/></defs><rect width="1" height="1" fill="url(#g)"/></svg>"#,
+    )
+    .expect_err("a negative outer radius should be refused");
     assert!(matches!(
-        radial,
+        negative_radius,
+        Error::Processing(ProcessingError::Svg(SvgError::Malformed {
+            attribute: "r",
+            ..
+        }))
+    ));
+
+    let singular_transform = svg::parse(
+        r#"<svg width="1" height="1"><defs><radialGradient id="g" gradientTransform="scale(0)"/></defs><rect width="1" height="1" fill="url(#g)"/></svg>"#,
+    )
+    .expect_err("a singular radial transform should be refused");
+    assert!(matches!(
+        singular_transform,
         Error::Processing(ProcessingError::Svg(SvgError::Malformed {
             attribute: "fill",
             ..
