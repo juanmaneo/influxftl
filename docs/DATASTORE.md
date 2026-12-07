@@ -106,15 +106,16 @@ the time range (`start`, `end`, `timespan`, `count`: `FETCH.computeTimeRange`, p
 ISO 8601 dates and `P…` durations, a negative `timespan` as a `count`, swapped bounds put right).
 Supported: `type` (and the typed `FETCHLONG`, `FETCHDOUBLE`, `FETCHSTRING`, `FETCHBOOLEAN`),
 `boundary`, `boundary.pre`, `boundary.post`, `skip`, `step`, `timestep`, `gskip`, `gcount`,
-`keepempty`, `merge` and `priority` (read, no effect). The result is a list of series, the most
-recent datapoint of each first. A `metaset` string is read as OPB64, AES-unwrapped and gunzipped;
+`keepempty`, `merge` and `priority` (read, no effect). `encoders: true` returns `GTSENCODER`
+values instead of `GTS` values. The result is a list of series, the most recent datapoint of each
+first. A `metaset` string is read as OPB64, AES-unwrapped and gunzipped;
 a byte array is read as raw compact Thrift. Both require `warp.aes.metasets`. A MetaSet supplies
 the exact class/label identities, expiry, optional time bounds and maximum duration/count; explicit
 `boundary.pre` and `boundary.post` are refused.
 
 Not supported, and refused with `<FUNCTION> does not support the '<parameter>' parameter.`:
 `gts`, `extra`, `typeattr`, `selpairs`, `active.after`, `quiet.after`, `sample`, `wtimestamp`,
-`ttl`, `showuuid`, `encoders` (when `true`).
+`ttl`, `showuuid`.
 
 ## `FIND`, `FINDSETS`, `FINDSTATS`
 

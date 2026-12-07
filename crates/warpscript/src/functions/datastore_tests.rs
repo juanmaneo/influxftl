@@ -109,6 +109,10 @@ fn fetch() {
             Ok(r#"[[{"c":"cpu","l":{"host":"a"},"a":{},"la":0,"v":[[3,30],[2,20],[1,10]]}]]"#),
         ),
         (
+            r"{ 'token' 'tok' 'selector' 'cpu{host=a}' 'end' 3 'count' 2 'encoders' T } FETCH",
+            Ok(r#"[[{"c":"cpu","l":{"host":"a"},"a":{},"la":0,"v":[[3,30],[2,20]]}]]"#),
+        ),
+        (
             r"[ 'tok' 'cpu' { 'host' 'a' } 3 5 ] FETCHDOUBLE",
             Ok(r"[[]]"),
         ),
@@ -291,8 +295,16 @@ fn fetch() {
             Err(r"FETCH does not support the 'showuuid' parameter."),
         ),
         (
-            r"{ 'token' 'tok' 'selector' 'cpu{}' 'encoders' T 'end' 3 'count' 2 } FETCH",
-            Err(r"FETCH does not support the 'encoders' parameter."),
+            r"{ 'token' 'tok' 'selector' 'cpu{host=a}' 'encoders' T 'end' 3 'count' 2 } FETCH 0 GET TYPEOF",
+            Ok(r#"["GTSENCODER"]"#),
+        ),
+        (
+            r"{ 'token' 'tok' 'selector' 'cpu{host=a}' 'encoders' F 'end' 3 'count' 2 } FETCH 0 GET TYPEOF",
+            Ok(r#"["GTS"]"#),
+        ),
+        (
+            r"{ 'token' 'tok' 'selector' 'cpu{host=a}' 'encoders' T 'end' 3 'count' 2 } FETCHLONG 0 GET TYPEOF",
+            Ok(r#"["GTSENCODER"]"#),
         ),
         (
             r"{ 'token' 'tok' 'selector' 'cpu{}' 'active.after' 1 'end' 3 'count' 2 } FETCH",

@@ -9,10 +9,13 @@
 //! The runtime has no Warp 10 token (InfluxDB authenticates the requests): the `token`
 //! parameter has to be there, as it is in a script written for Warp 10, and is not read. The
 //! parameters that depend on Warp 10's storage (`gts`, `extra`, `typeattr`, `selpairs`,
-//! `active.after`, `quiet.after`, `sample`, `wtimestamp`, `ttl`, `showuuid`, `encoders`) fail
-//! with [`DatastoreError::Unsupported`]; `docs/DATASTORE.md` has the details.
+//! `active.after`, `quiet.after`, `sample`, `wtimestamp`, `ttl`, `showuuid`) fail with
+//! [`DatastoreError::Unsupported`]. `encoders: true` returns `GTSENCODER` values; see
+//! `docs/DATASTORE.md` for the details.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -360,7 +363,7 @@ fn fetch_params(name: &str, map: &mut Params, metaset: Option<&MetaSet>) -> Resu
             "Only one of 'wtimestamp' and 'ttl' can be set to true.",
         ));
     }
-    for parameter in ["wtimestamp", "ttl", "showuuid", "encoders"] {
+    for parameter in ["wtimestamp", "ttl", "showuuid"] {
         if truth(parameter) {
             return Err(unsupported(name, parameter));
         }
@@ -439,6 +442,7 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
         mut request,
         value_type,
     } = fetch_params(name, &mut map, metaset.as_ref())?;
+    let encoders = matches!(get(&map, "encoders"), Some(Value::Boolean(true)));
     request.value_type = forced.or(value_type);
     let metaset_pagination = metaset
         .as_ref()
@@ -463,7 +467,16 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
     stack.push(Value::list(
         series
             .into_iter()
-            .map(|gts| Value::Gts(gts.shared()))
+            .map(|gts| {
+                if encoders {
+                    let mut encoder = GtsEncoder::new(0);
+                    encoder.metadata = gts.metadata.clone();
+                    encoder.encode(&gts);
+                    Value::Encoder(Rc::new(RefCell::new(encoder)))
+                } else {
+                    Value::Gts(gts.shared())
+                }
+            })
             .collect(),
     ));
     Ok(())
