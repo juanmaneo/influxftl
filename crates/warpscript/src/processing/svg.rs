@@ -6,7 +6,7 @@
 //! groups around it, with SVG's defaults: a black fill and no stroke.
 //!
 //! What is not read is not drawn: other elements, transforms, `style` attributes and gradients
-//! are ignored, and the path commands `S`, `T` and `A` are refused (see `DIVERGENCES.md`).
+//! are ignored, and the path commands `T` and `A` are refused (see `DIVERGENCES.md`).
 
 use super::curve::bezier_steps;
 use super::draw::Outline;
@@ -558,6 +558,7 @@ struct PathBuilder {
     subpaths: Vec<Subpath>,
     current: [f32; 2],
     start: [f32; 2],
+    last_cubic_control: Option<[f32; 2]>,
     open: bool,
 }
 
@@ -603,6 +604,18 @@ impl PathBuilder {
         Ok(())
     }
 
+    /// The reflected first control point for a smooth cubic, or the current point without a
+    /// preceding cubic segment.
+    fn smooth_control(&self) -> Result<[f32; 2]> {
+        let Some([x, y]) = self.last_cubic_control else {
+            return Ok(self.current);
+        };
+        Ok([
+            finite(2.0 * self.current[0] - x)?,
+            finite(2.0 * self.current[1] - y)?,
+        ])
+    }
+
     fn close(&mut self) {
         if let Some(subpath) = self.subpaths.last_mut() {
             subpath.closed = true;
@@ -622,7 +635,11 @@ fn path(text: &str) -> Result<Outline> {
         let mut command = first;
         loop {
             let relative = command.is_ascii_lowercase();
-            match command.to_ascii_uppercase() {
+            let path_command = command.to_ascii_uppercase();
+            if !matches!(path_command, 'C' | 'S') {
+                builder.last_cubic_control = None;
+            }
+            match path_command {
                 'M' => {
                     let [x, y] = take::<2>(&tokens, &mut index)?;
                     let point = builder.point(relative, [x, y])?;
@@ -650,6 +667,15 @@ fn path(text: &str) -> Result<Outline> {
                     let second = builder.point(relative, [second_x, second_y])?;
                     let end = builder.point(relative, [end_x, end_y])?;
                     builder.curve_to(first, second, end)?;
+                    builder.last_cubic_control = Some(second);
+                }
+                'S' => {
+                    let [second_x, second_y, end_x, end_y] = take::<4>(&tokens, &mut index)?;
+                    let first = builder.smooth_control()?;
+                    let second = builder.point(relative, [second_x, second_y])?;
+                    let end = builder.point(relative, [end_x, end_y])?;
+                    builder.curve_to(first, second, end)?;
+                    builder.last_cubic_control = Some(second);
                 }
                 'Q' => {
                     let [a, b, c, d] = take::<4>(&tokens, &mut index)?;

@@ -534,6 +534,32 @@ fn curves_pass_through_their_midpoints_and_end_on_their_anchors() {
 }
 
 #[test]
+fn smooth_cubic_curves_reflect_only_the_previous_cubic_control() {
+    let absolute = outline_of("M0 0 C0 4 4 4 4 0 S8 -4 8 0").stroke[0]
+        .points
+        .clone();
+    assert_eq!(absolute.len(), 41);
+    assert!(near(absolute[30], [6.0, -3.0]));
+    assert_eq!(absolute[40], [8.0, 0.0]);
+
+    let relative = outline_of("M0 0 C0 4 4 4 4 0 s4 -4 4 0 4 4 4 0").stroke[0]
+        .points
+        .clone();
+    assert_eq!(relative.len(), 61);
+    assert!(near(relative[30], [6.0, -3.0]));
+    assert!(near(relative[50], [10.0, 3.0]));
+    assert_eq!(relative[60], [12.0, 0.0]);
+
+    let first_curve = outline_of("M1 1 S2 2 3 3").stroke[0].points.clone();
+    assert!(near(first_curve[10], [1.625, 1.625]));
+
+    let after_line = outline_of("M0 0 C0 4 4 4 4 0 L6 0 S8 2 8 0").stroke[0]
+        .points
+        .clone();
+    assert!(near(after_line[31], [7.0, 0.75]));
+}
+
+#[test]
 fn numbers_read_decimals_exponents_and_signs() {
     // `1.5.5` is the two numbers 1.5 and .5.
     assert_eq!(
@@ -566,6 +592,13 @@ fn path_data_that_is_malformed_is_refused() {
         }
     );
     assert_eq!(
+        path_refused("M0 0 S1 2 3"),
+        SvgError::Malformed {
+            attribute: "d",
+            reason: "a command with too few numbers",
+        }
+    );
+    assert_eq!(
         path_refused("M0 0 #"),
         SvgError::Malformed {
             attribute: "d",
@@ -590,10 +623,6 @@ fn path_data_that_is_malformed_is_refused() {
 #[test]
 fn commands_that_are_not_read_are_refused() {
     assert_eq!(
-        path_refused("M0 0 S1 1 2 2"),
-        SvgError::PathCommand { command: 'S' }
-    );
-    assert_eq!(
         path_refused("M0 0 A1 1 0 0 1 2 2"),
         SvgError::PathCommand { command: 'A' }
     );
@@ -601,10 +630,6 @@ fn commands_that_are_not_read_are_refused() {
         path_refused("M0 0 T1 1"),
         SvgError::PathCommand { command: 'T' }
     );
-    assert!(matches!(
-        path_refused("M0 0 s1 1 2 2"),
-        SvgError::PathCommand { .. }
-    ));
     // An exponent with no digits is not part of its number, so its `e` is read as a command.
     assert!(matches!(
         path_refused("M0 0 H5e"),
@@ -636,6 +661,10 @@ fn path_coordinates_that_overflow_are_refused() {
     );
     assert_eq!(error_of(&path_document("M3e38 0 q3e38 0 0 0")), overflow);
     assert_eq!(error_of(&path_document("M3e38 0 q0 0 3e38 0")), overflow);
+    assert_eq!(
+        error_of(&path_document("M2e38 0 C0 0 -2e38 0 2e38 0 S0 0 1 1")),
+        negative
+    );
     // A control value of 2e38 or more, tripled by the Bernstein terms of a curve, overflows.
     assert_eq!(
         error_of(&path_document("M0 0 C2e38 0 2e38 0 2e38 0")),
