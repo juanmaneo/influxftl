@@ -71,14 +71,14 @@ fn post(path: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn post_gzip(path: &str, body: &[u8]) -> Vec<u8> {
+fn post_gzip(path: &str, body: &[u8], gzip_header: &str) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder
         .write_all(body)
         .expect("the gzip body should be written");
     let compressed = encoder.finish().expect("the gzip body should be finished");
     let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: x\r\n{gzip_header}\r\nContent-Length: {}\r\n\r\n",
         compressed.len()
     )
     .into_bytes();
@@ -106,7 +106,21 @@ fn a_script_is_run_and_the_stack_answered() {
 
 #[test]
 fn a_gzip_encoded_script_is_decompressed_before_execution() {
-    let text = answer(&post_gzip("/api/v0/exec", b"40 2 +"));
+    let text = answer(&post_gzip(
+        "/api/v0/exec",
+        b"40 2 +",
+        "Content-Type: application/gzip",
+    ));
+    assert_eq!(status_and_body(&text), ("HTTP/1.1 200 OK", "[42]"));
+}
+
+#[test]
+fn a_gzip_content_encoding_is_also_decoded() {
+    let text = answer(&post_gzip(
+        "/api/v0/exec",
+        b"40 2 +",
+        "Content-Encoding: gzip",
+    ));
     assert_eq!(status_and_body(&text), ("HTTP/1.1 200 OK", "[42]"));
 }
 

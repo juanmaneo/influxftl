@@ -130,6 +130,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         return Err(Rejection::Malformed.into());
     }
     let mut length = 0;
+    let mut content_type = None;
     let mut content_encoding = None;
     loop {
         let header = read_line(reader, &mut budget)?;
@@ -144,6 +145,8 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             length = value
                 .parse::<usize>()
                 .map_err(|_| Rejection::BadContentLength(value.to_owned()))?;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("content-encoding") {
             content_encoding = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
@@ -155,25 +158,30 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
     if length > MAX_BODY {
         return Err(Rejection::BodyTooLarge.into());
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    let body = match content_encoding.as_deref() {
-        None => body,
-        Some(encoding) if encoding.eq_ignore_ascii_case("identity") => body,
-        Some(encoding) if encoding.eq_ignore_ascii_case("gzip") => {
-            let mut decoded = Vec::new();
-            MultiGzDecoder::new(body.as_slice())
-                .take(MAX_BODY as u64 + 1)
-                .read_to_end(&mut decoded)
-                .map_err(|_| Rejection::InvalidGzipBody)?;
-            if decoded.len() > MAX_BODY {
-                return Err(Rejection::BodyTooLarge.into());
-            }
-            decoded
-        }
-        Some(encoding) => {
+    let mut request_body = vec![0; length];
+    reader.read_exact(&mut request_body)?;
+    let gzip_content_type = content_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/gzip"));
+    let gzip_content_encoding = match content_encoding.as_deref() {
+        Some(encoding) if encoding.eq_ignore_ascii_case("gzip") => true,
+        Some(encoding) if !encoding.eq_ignore_ascii_case("identity") => {
             return Err(Rejection::UnsupportedContentEncoding(encoding.to_owned()).into());
         }
+        _ => false,
+    };
+    let body = if gzip_content_type || gzip_content_encoding {
+        let mut decoded = Vec::new();
+        MultiGzDecoder::new(request_body.as_slice())
+            .take(MAX_BODY as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(|_| Rejection::InvalidGzipBody)?;
+        if decoded.len() > MAX_BODY {
+            return Err(Rejection::BodyTooLarge.into());
+        }
+        decoded
+    } else {
+        request_body
     };
     Ok(Request {
         method: method.to_owned(),
