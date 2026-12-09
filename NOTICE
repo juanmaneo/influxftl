@@ -176,8 +176,8 @@ license:
 fdlibm — Sun Microsystems permissive notice
 ========================================================================
 
-`ASIN`, `ACOS`, `ATAN` and `IEEEREMAINDER` in crates/warpscript/src/jmath.rs follow the
-algorithms of e_asin.c, e_acos.c, s_atan.c and e_remainder.c from fdlibm
+`ASIN`, `ACOS`, `ATAN`, `ATAN2` and `IEEEREMAINDER` in crates/warpscript/src/jmath.rs follow the
+algorithms of e_asin.c, e_acos.c, s_atan.c, e_atan2.c and e_remainder.c from fdlibm
 (https://www.netlib.org/fdlibm/):
 
    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.

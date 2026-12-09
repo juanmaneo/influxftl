@@ -1,7 +1,7 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan` and `ieee_remainder` follow the algorithms of fdlibm's e_asin.c,
-// e_acos.c, s_atan.c and e_remainder.c:
+// `asin`, `acos`, `atan`, `atan2` and `ieee_remainder` follow the algorithms of fdlibm's
+// e_asin.c, e_acos.c, s_atan.c, e_atan2.c and e_remainder.c:
 //   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -468,6 +468,89 @@ pub fn atan(input: f64) -> f64 {
                 result
             }
         }
+    }
+}
+
+/// `StrictMath.atan2` (fdlibm `__ieee754_atan2`), with the same raw-bit results as OpenJDK.
+/// NaNs are propagated by addition, preserving the platform's IEEE NaN payload behavior.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    const ONE_BITS: u64 = 0x3ff0_0000_0000_0000;
+    const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
+    const ZERO: f64 = 0.0;
+    const TINY: f64 = 1.0e-300;
+    const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
+    const PI_LO: f64 = f64::from_bits(0x3ca1_a626_3314_5c07);
+    const PI_OVER_2: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
+    const PI_OVER_4: f64 = f64::from_bits(0x3fe9_21fb_5444_2d18);
+
+    if x.is_nan() || y.is_nan() {
+        return x + y;
+    }
+    if x.to_bits() == ONE_BITS {
+        return atan(y);
+    }
+
+    let x_bits = x.to_bits();
+    let y_bits = y.to_bits();
+    let x_magnitude = x_bits & 0x7fff_ffff_ffff_ffff;
+    let y_magnitude = y_bits & 0x7fff_ffff_ffff_ffff;
+    let quadrant = ((y_bits >> 63) | ((x_bits >> 62) & 0x2)) as u8;
+
+    if y_magnitude == 0 {
+        return match quadrant {
+            0 | 1 => y,
+            2 => PI + TINY,
+            _ => -PI - TINY,
+        };
+    }
+    if x_magnitude == 0 {
+        return if y.is_sign_negative() {
+            -PI_OVER_2 - TINY
+        } else {
+            PI_OVER_2 + TINY
+        };
+    }
+
+    if x_magnitude == INFINITY_BITS {
+        if y_magnitude == INFINITY_BITS {
+            return match quadrant {
+                0 => PI_OVER_4 + TINY,
+                1 => -PI_OVER_4 - TINY,
+                2 => 3.0 * PI_OVER_4 + TINY,
+                _ => -3.0 * PI_OVER_4 - TINY,
+            };
+        }
+        return match quadrant {
+            0 => ZERO,
+            1 => -ZERO,
+            2 => PI + TINY,
+            _ => -PI - TINY,
+        };
+    }
+    if y_magnitude == INFINITY_BITS {
+        return if y.is_sign_negative() {
+            -PI_OVER_2 - TINY
+        } else {
+            PI_OVER_2 + TINY
+        };
+    }
+
+    let x_exponent = ((x_bits >> 52) & 0x7ff) as i32;
+    let y_exponent = ((y_bits >> 52) & 0x7ff) as i32;
+    let exponent_difference = y_exponent - x_exponent;
+    let angle = if exponent_difference > 60 {
+        PI_OVER_2 + 0.5 * PI_LO
+    } else if x.is_sign_negative() && exponent_difference < -60 {
+        ZERO
+    } else {
+        atan((y / x).abs())
+    };
+
+    match quadrant {
+        0 => angle,
+        1 => -angle,
+        2 => PI - (angle - PI_LO),
+        _ => (angle - PI_LO) - PI,
     }
 }
 

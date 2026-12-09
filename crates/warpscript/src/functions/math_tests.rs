@@ -182,6 +182,7 @@ fn binary_double_functions() {
     assert_top("1.0 2.0 NEXTAFTER", 1.0000000000000002);
     assert_top("1.0 0.0 NEXTAFTER", 0.9999999999999999);
     assert_top("1 1 ATAN2", 0.7853981633974483);
+    assert_top("0 -1 ATAN2", std::f64::consts::PI);
     assert_fails(
         "1 'a' HYPOT",
         "HYPOT can only operate on 2 numerical values",

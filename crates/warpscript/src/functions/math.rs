@@ -219,7 +219,7 @@ binary_functions! {
     hypot => "HYPOT", Binary::Double(f64::hypot), false;
     ieeeremainder => "IEEEREMAINDER", Binary::Double(jmath::ieee_remainder), false;
     nextafter => "NEXTAFTER", Binary::Double(jmath::next_after), false;
-    atan2 => "ATAN2", Binary::Double(f64::atan2), false;
+    atan2 => "ATAN2", Binary::Double(jmath::atan2), false;
     floordiv => "FLOORDIV", Binary::Long(jmath::floor_div), false;
     floormod => "FLOORMOD", Binary::Long(jmath::floor_mod), false;
     addexact => "ADDEXACT", Binary::Long(jmath::add_exact), true;
