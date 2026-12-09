@@ -340,7 +340,7 @@ As an Apache-2.0 derivative work, the repository follows section 4 of the licens
 | [mustache.java 0.9.6](https://github.com/spullara/mustache.java) (RightTime, Inc.) | Apache-2.0 | `TEMPLATE` (template compiler and renderer) |
 | [Apache Commons Math 3.6.1](https://commons.apache.org/math/) (ASF) | Apache-2.0 | numerical routines of `cmath.rs`, interpolators of `interpolation.rs`, Levenberg-Marquardt fitting of `curvefit.rs` |
 | [Bouncy Castle](https://www.bouncycastle.org) (Legion of the Bouncy Castle) | MIT-style | Argon2 engine of `ARGON2`; OpenPGP packet and signature code of `openpgp/` |
-| [fdlibm](https://www.netlib.org/fdlibm/) (Sun Microsystems) | permissive Sun notice | `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `HYPOT`, `IEEEREMAINDER`, `SINH` and `TANH` algorithms |
+| [fdlibm](https://www.netlib.org/fdlibm/) (Sun Microsystems) | permissive Sun notice | `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `EXPM1`, `HYPOT`, `IEEEREMAINDER`, `SINH` and `TANH` algorithms |
 | [Noto Sans, Noto Serif, Noto Sans Mono](https://github.com/notofonts/latin-greek-cyrillic) (The Noto Project Authors) | SIL OFL 1.1 | advance widths of the typography functions (`processing/font_advances.rs`; DIVERGENCES §44) |
 | [Processing](https://github.com/processing/processing4) core library (Processing Foundation) | LGPL-2.1 | **Not used as a dependency.** The `P*` functions, the typography functions included, follow the observation-only rule of `docs/PORTING.md` §9; their glyphs are the port's own bitmaps (DIVERGENCES §44) |
 
@@ -380,7 +380,7 @@ describe what this software is compatible with or runs on (nominative use). This
   Levenberg-Marquardt fitting in `curvefit.rs`.
 - **[The Legion of the Bouncy Castle](https://www.bouncycastle.org)** (MIT-style): the Argon2
   implementation ported for `ARGON2`, and the OpenPGP behaviour reproduced in `openpgp/`.
-- **fdlibm** (Sun Microsystems): the inverse-trigonometric, IEEE remainder, hyperbolic sine and cosine, hypotenuse and hyperbolic tangent algorithms.
+- **fdlibm** (Sun Microsystems): the inverse-trigonometric, IEEE remainder, hyperbolic sine and cosine, hypotenuse, `expm1` and hyperbolic tangent algorithms.
 - **[Pyrolite](https://github.com/irmen/pickle)** (Irmen de Jong, MIT): the pickle serializer
   and deserializer ported for `->PICKLE` and `PICKLE->`.
 - **[GeoXP](https://github.com/senx/geoxplib)** (SenX, Apache-2.0): the HHCode geo-indexing

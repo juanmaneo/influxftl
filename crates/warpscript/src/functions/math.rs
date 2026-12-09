@@ -200,7 +200,7 @@ unary_functions! {
     sqrt => "SQRT", Unary::Double(f64::sqrt);
     cbrt => "CBRT", Unary::Double(f64::cbrt);
     exp => "EXP", Unary::Double(f64::exp);
-    expm1 => "EXPM1", Unary::Double(f64::exp_m1);
+    expm1 => "EXPM1", Unary::Double(jmath::expm1);
     log => "LOG", Unary::Double(f64::ln);
     log10 => "LOG10", Unary::Double(f64::log10);
     log1p => "LOG1P", Unary::Double(f64::ln_1p);

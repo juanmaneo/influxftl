@@ -131,6 +131,8 @@ fn unary_double_functions() {
     assert_top("27 CBRT", 3.0);
     assert_top("1 EXP", 2.718281828459045);
     assert_top("1e-10 EXPM1", 1.00000000005E-10);
+    assert_top("0.5 EXPM1", f64::from_bits(0x3fe4_c253_1c3c_0d38));
+    assert_top("-0.0 EXPM1", -0.0);
     assert_top("10 LOG", 2.302585092994046);
     assert_top("1000 LOG10", 3.0);
     assert_top("1e-10 LOG1P", 9.999999999500001E-11);

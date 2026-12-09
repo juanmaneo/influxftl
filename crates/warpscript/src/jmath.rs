@@ -635,10 +635,10 @@ fn fdlibm_exp(mut x: f64) -> f64 {
     if k < -1021 { y * TWO_M1000 } else { y }
 }
 
-/// fdlibm `expm1`, used by `COSH`, `SINH` and `TANH` to avoid loss of precision near zero.
+/// `StrictMath.expm1` (fdlibm `expm1`), used directly and by the hyperbolic functions.
 // Keep fdlibm's compact symbols to make arithmetic review against `s_expm1.c` direct.
 #[allow(clippy::many_single_char_names)]
-fn fdlibm_expm1(x: f64) -> f64 {
+pub fn expm1(x: f64) -> f64 {
     const ONE: f64 = 1.0;
     const HUGE: f64 = 1.0e300;
     const TINY: f64 = 1.0e-300;
@@ -780,10 +780,10 @@ pub fn tanh(x: f64) -> f64 {
 
         let absolute = x.abs();
         if absolute_high_word >= 0x3ff0_0000 {
-            let exponential_minus_one = fdlibm_expm1(2.0 * absolute);
+            let exponential_minus_one = expm1(2.0 * absolute);
             ONE - 2.0 / (exponential_minus_one + 2.0)
         } else {
-            let exponential_minus_one = fdlibm_expm1(-2.0 * absolute);
+            let exponential_minus_one = expm1(-2.0 * absolute);
             -exponential_minus_one / (exponential_minus_one + 2.0)
         }
     } else {
@@ -816,7 +816,7 @@ pub fn sinh(x: f64) -> f64 {
             return x;
         }
 
-        let exponential_minus_one = fdlibm_expm1(x.abs());
+        let exponential_minus_one = expm1(x.abs());
         if absolute_high_word < 0x3ff0_0000 {
             return half
                 * (2.0 * exponential_minus_one
@@ -853,7 +853,7 @@ pub fn cosh(x: f64) -> f64 {
 
     let absolute = x.abs();
     if high_word < 0x3fd6_2e43 {
-        let difference = fdlibm_expm1(absolute);
+        let difference = expm1(absolute);
         let sum = 1.0 + difference;
         if high_word < 0x3c80_0000 {
             return sum;

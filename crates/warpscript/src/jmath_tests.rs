@@ -552,6 +552,51 @@ fn cosh_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn expm1_matches_openjdk_strict_math_bit_for_bit() {
+    // These EXPM1 vectors were generated with OpenJDK StrictMath.expm1.
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x0000_0000_0000_0001),
+        (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        (0x3c8f_ffff_ffff_ffff, 0x3c8f_ffff_ffff_ffff),
+        (0x3c90_0000_0000_0000, 0x3c90_0000_0000_0000),
+        (0x3c90_0000_0000_0001, 0x3c90_0000_0000_0001),
+        (0x3fd9_9999_9999_999a, 0x3fdf_7a0e_4bee_ff80),
+        (0xbfd9_9999_9999_999a, 0xbfd5_1979_f31b_1e25),
+        (0x3fd6_2e42_fefa_39ef, 0x3fda_8279_99fc_ef32),
+        (0xbfd6_2e42_fefa_39ef, 0xbfd2_bec3_3301_8867),
+        (0x3fd0_0000_0000_0000, 0x3fd2_2d78_f0fa_061a),
+        (0xbfd0_0000_0000_0000, 0xbfcc_5041_854d_f7d4),
+        (0x3fe0_0000_0000_0000, 0x3fe4_c253_1c3c_0d38),
+        (0xbfe0_0000_0000_0000, 0xbfd9_2e9a_0720_d3ec),
+        (0x3ff0_0000_0000_0000, 0x3ffb_7e15_1628_aed2),
+        (0xbff0_0000_0000_0000, 0xbfe4_3a54_e4e9_8864),
+        (0x3ff0_a2b2_ffff_ffff, 0x3ffd_413e_ee38_ac54),
+        (0x3ff0_a2b3_0000_0000, 0x3ffd_413e_ee38_ac56),
+        (0x4034_0000_0000_0000, 0x41bc_eb08_8a68_e804),
+        (0xc034_0000_0000_0000, 0xbfef_ffff_fee4_b79b),
+        (0x404c_0000_0000_0000, 0x44fb_aed1_6a6e_0da7),
+        (0xc04c_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x404c_8000_0000_0000, 0x4512_cffd_febd_e1a1),
+        (0xc04c_8000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x4086_2e42_fefa_39ee, 0x7fef_ffff_ffff_fb2a),
+        (0x4086_2e42_fefa_39ef, 0x7fef_ffff_ffff_ff2a),
+        (0x4086_2e42_fefa_39f0, 0x7ff0_0000_0000_0000),
+        (0xc087_4910_d52d_304f, 0xbff0_0000_0000_0000),
+        (0xc087_4910_d52d_3050, 0xbff0_0000_0000_0000),
+        (0xc087_4910_d52d_3051, 0xbff0_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_5678, 0xfff8_0000_0000_5678),
+    ];
+    for (input, expected) in cases {
+        assert_bits(expm1(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn sinh_matches_openjdk_strict_math_bit_for_bit() {
     // These SINH vectors were generated with OpenJDK 8 StrictMath.sinh.
     let cases = [
