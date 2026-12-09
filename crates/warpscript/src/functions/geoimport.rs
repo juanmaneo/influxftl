@@ -683,7 +683,9 @@ mod geometry_conversion_tests {
         let coordinate = Coord::new(1.0, 2.0, None).expect("finite coordinate");
         assert!(matches!(
             to_geo_geometry(&Geometry::Point(Some(coordinate))),
-            geo::Geometry::Point(point) if point.0.x == 1.0 && point.0.y == 2.0
+            geo::Geometry::Point(point)
+                if (point.0.x - 1.0).abs() < f64::EPSILON
+                    && (point.0.y - 2.0).abs() < f64::EPSILON
         ));
     }
 }

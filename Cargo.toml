@@ -22,6 +22,8 @@ anyhow = "1"
 serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 getrandom = "0.4"
+# Constant-time comparison of configured HTTP bearer credentials.
+subtle = "2.6.1"
 # Java-style regular expressions (lookaround, backreferences) for MATCH / MATCHER / REPLACE.
 fancy-regex = "0.20"
 # Guava `BaseEncoding.base64()` / `base64Url()` equivalents (`->B64`, `B64->`…). The default

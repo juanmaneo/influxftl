@@ -159,6 +159,7 @@ fn serve(
     host_config: &HostConfig,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(address).with_context(|| format!("listening on {address}"))?;
+    http::validate_listener(&listener, host_config).context("validating HTTP listener")?;
     writeln!(io.stdout, "influxftl: listening on http://{address}").context("writing to stdout")?;
     io.stdout.flush().context("flushing stdout")?;
     http::serve_with_config(&listener, connections, io.datastore.as_ref(), host_config)

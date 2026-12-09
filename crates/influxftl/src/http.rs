@@ -5,9 +5,10 @@
 //! gets a `500` with the line and the message in `X-Warp10-Error-Line` and
 //! `X-Warp10-Error-Message`. `GET /health` answers `200`.
 //!
-//! This is a deliberately small server (one request per connection, `Content-Length` bodies):
-//! it serves the clients of a deployment, behind the authentication of InfluxDB 3. `gzip`
-//! request bodies are decoded, with the same maximum size as an uncompressed script.
+//! This is a deliberately small server (one request per connection, `Content-Length` bodies).
+//! `INFLUXFTL_HTTP_BEARER_TOKEN` optionally authenticates execution requests; this endpoint
+//! credential is separate from WarpScript capabilities and InfluxDB credentials. `gzip` request
+//! bodies are decoded, with the same maximum size as an uncompressed script.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,11 +18,13 @@ use std::time::Instant;
 
 use flate2::read::MultiGzDecoder;
 use indexmap::IndexMap;
+use subtle::ConstantTimeEq;
 use warpscript::Value;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
 use crate::exec::{self, ExecutionOptions, ExportBehavior, PathParameter, ScriptError};
+use crate::host::valid_bearer_token;
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
@@ -59,6 +62,9 @@ pub enum Rejection {
     /// A gzip request body is malformed or corrupt.
     #[error("invalid gzip request body")]
     InvalidGzipBody,
+    /// The request has no single valid configured bearer credential.
+    #[error("authentication required")]
+    Unauthorized,
     /// A path that is not served.
     #[error("not found")]
     NotFound,
@@ -90,6 +96,7 @@ impl Rejection {
             Rejection::BodyTooLarge => (413, "Payload Too Large"),
             Rejection::Chunked => (411, "Length Required"),
             Rejection::UnsupportedContentEncoding(_) => (415, "Unsupported Media Type"),
+            Rejection::Unauthorized => (401, "Unauthorized"),
             Rejection::NotFound => (404, "Not Found"),
             Rejection::MethodNotAllowed => (405, "Method Not Allowed"),
         }
@@ -321,6 +328,13 @@ fn append_script_headers(response: &mut Response, script_headers: Option<Vec<(St
 fn exposed_headers(headers: &[(String, String)]) -> Value {
     let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
     for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("x-warp10-capabilities")
+        {
+            continue;
+        }
         if let Some((_, values)) = grouped
             .iter_mut()
             .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
@@ -512,6 +526,11 @@ fn route(
         .split_once('?')
         .map_or(request.path.as_str(), |(path, _)| path);
     if target_path == EXEC_PATH || target_path.starts_with("/api/v0/exec/") {
+        if let Some(expected_token) = host_config.http_bearer_token()
+            && !has_valid_bearer_credential(request, expected_token)
+        {
+            return Err(Rejection::Unauthorized);
+        }
         if request.method != "POST" {
             return Err(Rejection::MethodNotAllowed);
         }
@@ -575,10 +594,37 @@ fn handle_configured(
     response.write_to(connection)
 }
 
+/// Whether exactly one well-formed bearer credential matches the configured secret.
+fn has_valid_bearer_credential(request: &Request, expected_token: &str) -> bool {
+    let mut authorization_headers = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let Some((_, authorization)) = authorization_headers.next() else {
+        return false;
+    };
+    if authorization_headers.next().is_some() {
+        return false;
+    }
+    let Some((scheme, credential)) = authorization.split_once(' ') else {
+        return false;
+    };
+    let token = credential.trim_start_matches(' ');
+    scheme.eq_ignore_ascii_case("Bearer")
+        && valid_bearer_token(token)
+        && bool::from(token.as_bytes().ct_eq(expected_token.as_bytes()))
+}
+
 /// The answer to a request that cannot be served.
 fn rejection_response(rejection: &Rejection) -> Response {
     let (status, reason) = rejection.status();
-    Response::text(status, reason, &rejection.to_string())
+    let mut response = Response::text(status, reason, &rejection.to_string());
+    if matches!(rejection, Rejection::Unauthorized) {
+        response
+            .headers
+            .push(("WWW-Authenticate".to_owned(), "Bearer".to_owned()));
+    }
+    response
 }
 
 /// Serve the connections of a listener, a thread for each one, `limit` of them or forever.
@@ -596,16 +642,34 @@ pub fn serve(
 
 /// Serve connections with the stack settings supplied by the host.
 ///
+/// Non-loopback listeners require `INFLUXFTL_HTTP_BEARER_TOKEN` to be set in [`HostConfig`].
+///
 /// # Errors
 ///
-/// The listener failed to accept a connection.
+/// The listener failed to accept a connection, or a non-loopback listener has no bearer token.
 pub fn serve_with_config(
     listener: &TcpListener,
     limit: Option<usize>,
     datastore: Option<&Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> io::Result<()> {
+    validate_listener(listener, host_config)?;
     serve_connections_configured(&mut listener.incoming(), limit, datastore, host_config)
+}
+
+/// Validate that an externally reachable listener has endpoint authentication configured.
+pub(crate) fn validate_listener(
+    listener: &TcpListener,
+    host_config: &HostConfig,
+) -> io::Result<()> {
+    let address = listener.local_addr()?;
+    if !address.ip().is_loopback() && host_config.http_bearer_token().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "non-loopback HTTP listeners require INFLUXFTL_HTTP_BEARER_TOKEN",
+        ));
+    }
+    Ok(())
 }
 
 /// Serve connections, a thread for each one, `limit` of them or all of them.

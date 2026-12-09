@@ -20,6 +20,8 @@ pub const CAPABILITIES_VARIABLE: &str = "INFLUXFTL_CAPABILITIES";
 pub const CONFIG_VARIABLE: &str = "INFLUXFTL_CONFIG";
 /// JSON object mapping literal tokens to their `.cap:` token attributes.
 pub const CAPADD_TOKENS_VARIABLE: &str = "INFLUXFTL_CAPADD_TOKENS";
+/// Bearer credential required by the HTTP execution endpoint and non-loopback listeners.
+pub const HTTP_BEARER_TOKEN_VARIABLE: &str = "INFLUXFTL_HTTP_BEARER_TOKEN";
 /// `warp.aes.metasets` value, in Warp 10's `hex:` or `base64:` key format.
 pub const METASETS_KEY_VARIABLE: &str = "INFLUXFTL_METASETS_KEY";
 
@@ -33,6 +35,9 @@ pub enum HostConfigError {
         /// Name of the environment setting that was not UTF-8.
         name: &'static str,
     },
+    /// The HTTP bearer credential is empty or is not an RFC 6750 bearer token.
+    #[error("INFLUXFTL_HTTP_BEARER_TOKEN must be a non-empty bearer token")]
+    InvalidHttpBearerToken,
     /// A configuration JSON value was malformed or had values of the wrong type.
     #[error("{name} must be a JSON object of string values")]
     InvalidStringMap {
@@ -68,14 +73,17 @@ pub enum HostConfigError {
 /// Stack settings supplied by the process host.
 ///
 /// Capabilities and configuration values are copied to every new script stack. The token map is
-/// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens. When
-/// `warp.aes.securescripts` is configured, its validated codec is shared by the stacks.
+/// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens. The
+/// optional HTTP bearer credential is for endpoint authentication only and is never installed
+/// as a script capability. When `warp.aes.securescripts` is configured, its validated codec is
+/// shared by the stacks.
 #[derive(Clone, Default)]
 pub struct HostConfig {
     capabilities: IndexMap<String, String>,
     properties: IndexMap<String, String>,
     secure_codec: Option<Arc<WarpSecureCodec>>,
     token_attributes: Arc<BTreeMap<String, IndexMap<String, String>>>,
+    http_bearer_token: Option<String>,
 }
 
 impl fmt::Debug for HostConfig {
@@ -89,6 +97,10 @@ impl fmt::Debug for HostConfig {
                 &self.secure_codec.is_some(),
             )
             .field("configured_tokens_count", &self.token_attributes.len())
+            .field(
+                "http_bearer_auth_configured",
+                &self.http_bearer_token.is_some(),
+            )
             .finish()
     }
 }
@@ -103,9 +115,9 @@ impl HostConfig {
     ///
     /// # Errors
     ///
-    /// A non-UTF-8 variable, malformed JSON, malformed secure-script AES key, or a token entry
-    /// with an empty token or an attribute that is not a `.cap:` name with a non-empty capability
-    /// name.
+    /// A non-UTF-8 variable, malformed JSON, malformed secure-script AES key, invalid HTTP bearer
+    /// credential, or a token entry with an empty token or an attribute that is not a `.cap:` name
+    /// with a non-empty capability name.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, HostConfigError> {
         let capabilities = string_map(lookup, CAPABILITIES_VARIABLE)?;
         let mut properties = string_map(lookup, CONFIG_VARIABLE)?;
@@ -122,12 +134,25 @@ impl HostConfig {
             None => None,
         };
         let token_attributes = token_map(lookup)?;
+        let http_bearer_token = text_setting(lookup, HTTP_BEARER_TOKEN_VARIABLE)?;
+        if http_bearer_token
+            .as_deref()
+            .is_some_and(|token| !valid_bearer_token(token))
+        {
+            return Err(HostConfigError::InvalidHttpBearerToken);
+        }
         Ok(Self {
             capabilities,
             properties,
             secure_codec,
             token_attributes: Arc::new(token_attributes),
+            http_bearer_token,
         })
+    }
+
+    /// The configured HTTP endpoint bearer credential, if any.
+    pub(crate) fn http_bearer_token(&self) -> Option<&str> {
+        self.http_bearer_token.as_deref()
     }
 
     /// Install these settings on a new interpreter stack.
@@ -165,6 +190,28 @@ impl TokenResolver for ConfiguredTokenResolver {
     fn token_attributes(&self, token: &str) -> Option<IndexMap<String, String>> {
         self.token_attributes.get(token).cloned()
     }
+}
+
+pub(crate) fn valid_bearer_token(token: &str) -> bool {
+    let mut saw_token_character = false;
+    let mut saw_padding = false;
+    for byte in token.bytes() {
+        if byte == b'=' {
+            if !saw_token_character {
+                return false;
+            }
+            saw_padding = true;
+            continue;
+        }
+        if saw_padding
+            || !(byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/'))
+        {
+            return false;
+        }
+        saw_token_character = true;
+    }
+    saw_token_character
 }
 
 fn text_setting(

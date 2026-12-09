@@ -140,9 +140,13 @@ cargo run -p influxftl -- run examples/hello.mc2
 # evaluate a one-liner and print the stack as JSON, top first
 cargo run -p influxftl -- eval "1 2 + 'hello' 3 ->LIST"
 
-# serve the execution endpoint
+# serve the execution endpoint on loopback
 cargo run -p influxftl -- serve --listen 127.0.0.1:8080
 curl --data-binary "40 2 +" http://127.0.0.1:8080/api/v0/exec      # [42]
+
+# for a trusted proxy or other non-loopback listener, configure a secret outside the command line
+INFLUXFTL_HTTP_BEARER_TOKEN='replace-with-a-high-entropy-token' \
+  cargo run -p influxftl -- serve --listen 0.0.0.0:8080
 ```
 
 `POST /api/v0/exec` answers the stack as JSON (top first) with `X-Warp10-Elapsed` and
@@ -153,7 +157,8 @@ parameters use `/api/v0/exec/symbol=<URL-encoded WarpScript>` segments; each val
 body and must leave exactly one stack value. WarpScript `HEADER` returns custom `X-` response
 headers on success and script failure; valid custom headers are exposed to cross-origin clients.
 To expose incoming HTTP headers to a script, set `X-Warp10-Expose-Headers` to a symbol name, for
-example `requestHeaders`; the symbol contains a map from header names to lists of values.
+example `requestHeaders`; the symbol contains a map from header names to lists of values. The server
+never exposes `Authorization`, `Proxy-Authorization`, `Cookie`, or `X-Warp10-Capabilities` this way.
 
 ```sh
 # InfluxDB 3 Core: a database (created by the first write) and, if needed, a token
@@ -166,11 +171,17 @@ cargo run -p influxftl -- eval "NEWGTS 'cpu' RENAME { 'host' 'a' } RELABEL 10 Na
 INFLUXFTL_DATASTORE=memory cargo run -p influxftl -- serve
 ```
 
-### Host stack configuration
+### Host configuration
 
-The binary reads these optional settings once at startup and installs them on every CLI and
-`/api/v0/exec` stack:
+The binary reads these optional settings once at startup. Stack settings are installed on every CLI
+and `/api/v0/exec` stack; the HTTP bearer credential is used only by the server:
 
+- `INFLUXFTL_HTTP_BEARER_TOKEN`: an RFC 6750 bearer token required on every `/api/v0/exec` request
+  when configured. A non-loopback listener is refused unless this is set. This authenticates the
+  `influxftl` HTTP endpoint only: it does not validate Warp 10 tokens, grant script capabilities,
+  or configure the separate outbound InfluxDB credential. `/health` remains public. The built-in
+  server uses plain HTTP, so expose it only over loopback or behind a trusted TLS-terminating proxy;
+  use a high-entropy secret and do not put it in source control or command-line arguments.
 - `INFLUXFTL_CAPABILITIES`: a JSON object of initial capability names to string values, for
   example `'{"limits":"enabled","maxops":"500000"}'`. These are grants to every script run
   by this process; choose values appropriate to the trust level of the endpoint.

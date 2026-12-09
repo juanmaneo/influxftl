@@ -10,7 +10,8 @@ use std::process::{Child, Command, Output};
 use std::time::Duration;
 
 use influxftl::host::{
-    CAPABILITIES_VARIABLE, CAPADD_TOKENS_VARIABLE, CONFIG_VARIABLE, METASETS_KEY_VARIABLE,
+    CAPABILITIES_VARIABLE, CAPADD_TOKENS_VARIABLE, CONFIG_VARIABLE, HTTP_BEARER_TOKEN_VARIABLE,
+    METASETS_KEY_VARIABLE,
 };
 use influxftl::{HostConfig, HostConfigError};
 use warpscript::secure_script::AES_SECURE_SCRIPTS_PROPERTY;
@@ -24,6 +25,7 @@ fn binary() -> Command {
         .env_remove(CAPADD_TOKENS_VARIABLE)
         .env_remove(CONFIG_VARIABLE)
         .env_remove(METASETS_KEY_VARIABLE)
+        .env_remove(HTTP_BEARER_TOKEN_VARIABLE)
         .env_remove("INFLUXFTL_DATASTORE");
     command
 }
@@ -270,6 +272,45 @@ fn secure_script_codec_reaches_cli_and_http_stacks() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+#[test]
+fn http_bearer_token_is_validated_and_kept_out_of_debug() {
+    let secret = "high_entropy-token+/==";
+    let config = HostConfig::from_lookup(&|name| {
+        (name == HTTP_BEARER_TOKEN_VARIABLE).then(|| OsString::from(secret))
+    })
+    .expect("a valid bearer token should configure endpoint authentication");
+    let debug = format!("{config:?}");
+    assert!(debug.contains("http_bearer_auth_configured: true"));
+    assert!(
+        !debug.contains(secret),
+        "debug output must not reveal the endpoint credential"
+    );
+
+    for candidate in ["", "=leading", "bad token", "token=padding-more"] {
+        let error = HostConfig::from_lookup(&|name| {
+            (name == HTTP_BEARER_TOKEN_VARIABLE).then(|| OsString::from(candidate))
+        })
+        .expect_err("malformed bearer tokens should be rejected");
+        assert!(matches!(error, HostConfigError::InvalidHttpBearerToken));
+    }
+}
+
+#[test]
+fn an_unauthenticated_wildcard_listener_fails_before_announcement() -> Result<(), Box<dyn Error>> {
+    let result = binary().args(["serve", "--listen", "0.0.0.0:0"]).output()?;
+    assert!(!result.status.success(), "the listener should be refused");
+    assert!(
+        result.stdout.is_empty(),
+        "a refused listener must not be announced"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(HTTP_BEARER_TOKEN_VARIABLE),
+        "the refusal should explain the required setting: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn host_config_reports_non_utf8_settings_as_typed_errors() {
@@ -284,6 +325,19 @@ fn host_config_reports_non_utf8_settings_as_typed_errors() {
         HostConfigError::NonUtf8Setting { name } if name == CONFIG_VARIABLE
     ));
     assert_eq!(error.to_string(), "INFLUXFTL_CONFIG is not UTF-8");
+
+    let bearer_error = HostConfig::from_lookup(&|name| {
+        (name == HTTP_BEARER_TOKEN_VARIABLE).then(|| OsString::from_vec(vec![0xff]))
+    })
+    .expect_err("a non-UTF-8 bearer credential should be rejected");
+    assert!(matches!(
+        bearer_error,
+        HostConfigError::NonUtf8Setting { name } if name == HTTP_BEARER_TOKEN_VARIABLE
+    ));
+    assert_eq!(
+        bearer_error.to_string(),
+        "INFLUXFTL_HTTP_BEARER_TOKEN is not UTF-8"
+    );
 }
 
 #[test]
