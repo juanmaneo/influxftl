@@ -6,7 +6,8 @@
 //! `X-Warp10-Error-Message`. `GET /health` answers `200`.
 //!
 //! This is a deliberately small server (one request per connection, `Content-Length` bodies):
-//! it serves the clients of a deployment, behind the authentication of InfluxDB 3.
+//! it serves the clients of a deployment, behind the authentication of InfluxDB 3. `gzip`
+//! request bodies are decoded, with the same maximum size as an uncompressed script.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
+use flate2::read::MultiGzDecoder;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
@@ -47,6 +49,12 @@ pub enum Rejection {
     /// A body in chunks, which is not supported.
     #[error("chunked requests are not supported: send a Content-Length")]
     Chunked,
+    /// A request uses a content encoding other than gzip or identity.
+    #[error("unsupported Content-Encoding '{0}'")]
+    UnsupportedContentEncoding(String),
+    /// A gzip request body is malformed or corrupt.
+    #[error("invalid gzip request body")]
+    InvalidGzipBody,
     /// A path that is not served.
     #[error("not found")]
     NotFound,
@@ -62,12 +70,14 @@ impl Rejection {
     /// The status code and the reason of the answer.
     fn status(&self) -> (u16, &'static str) {
         match self {
-            Rejection::Malformed | Rejection::BadContentLength(_) | Rejection::NotUtf8 => {
-                (400, "Bad Request")
-            }
+            Rejection::Malformed
+            | Rejection::BadContentLength(_)
+            | Rejection::InvalidGzipBody
+            | Rejection::NotUtf8 => (400, "Bad Request"),
             Rejection::HeadTooLarge => (431, "Request Header Fields Too Large"),
             Rejection::BodyTooLarge => (413, "Payload Too Large"),
             Rejection::Chunked => (411, "Length Required"),
+            Rejection::UnsupportedContentEncoding(_) => (415, "Unsupported Media Type"),
             Rejection::NotFound => (404, "Not Found"),
             Rejection::MethodNotAllowed => (405, "Method Not Allowed"),
         }
@@ -120,6 +130,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         return Err(Rejection::Malformed.into());
     }
     let mut length = 0;
+    let mut content_encoding = None;
     loop {
         let header = read_line(reader, &mut budget)?;
         if header.is_empty() {
@@ -133,6 +144,8 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             length = value
                 .parse::<usize>()
                 .map_err(|_| Rejection::BadContentLength(value.to_owned()))?;
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.eq_ignore_ascii_case("chunked")
         {
@@ -144,6 +157,24 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
+    let body = match content_encoding.as_deref() {
+        None => body,
+        Some(encoding) if encoding.eq_ignore_ascii_case("identity") => body,
+        Some(encoding) if encoding.eq_ignore_ascii_case("gzip") => {
+            let mut decoded = Vec::new();
+            MultiGzDecoder::new(body.as_slice())
+                .take(MAX_BODY as u64 + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|_| Rejection::InvalidGzipBody)?;
+            if decoded.len() > MAX_BODY {
+                return Err(Rejection::BodyTooLarge.into());
+            }
+            decoded
+        }
+        Some(encoding) => {
+            return Err(Rejection::UnsupportedContentEncoding(encoding.to_owned()).into());
+        }
+    };
     Ok(Request {
         method: method.to_owned(),
         path: path.to_owned(),

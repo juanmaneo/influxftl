@@ -71,6 +71,21 @@ fn post(path: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn post_gzip(path: &str, body: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(body)
+        .expect("the gzip body should be written");
+    let compressed = encoder.finish().expect("the gzip body should be finished");
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        compressed.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&compressed);
+    request
+}
+
 #[test]
 fn a_script_is_run_and_the_stack_answered() {
     let text = answer(&post("/api/v0/exec", "1 2 +"));
@@ -86,6 +101,36 @@ fn a_script_is_run_and_the_stack_answered() {
     assert!(
         text.contains("Content-Length: 3\r\nConnection: close\r\n"),
         "{text}"
+    );
+}
+
+#[test]
+fn a_gzip_encoded_script_is_decompressed_before_execution() {
+    let text = answer(&post_gzip("/api/v0/exec", b"40 2 +"));
+    assert_eq!(status_and_body(&text), ("HTTP/1.1 200 OK", "[42]"));
+}
+
+#[test]
+fn a_malformed_gzip_body_is_refused() {
+    let text = answer(
+        b"POST /api/v0/exec HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nbad",
+    );
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 400 Bad Request", "invalid gzip request body")
+    );
+}
+
+#[test]
+fn an_unsupported_content_encoding_is_refused() {
+    let text =
+        answer(b"POST /api/v0/exec HTTP/1.1\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(
+        status_and_body(&text),
+        (
+            "HTTP/1.1 415 Unsupported Media Type",
+            "unsupported Content-Encoding 'br'"
+        )
     );
 }
 
