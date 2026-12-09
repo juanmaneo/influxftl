@@ -597,6 +597,47 @@ fn expm1_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn log1p_matches_openjdk_math_bit_for_bit() {
+    // These LOG1P vectors were generated with OpenJDK 8 Math.log1p and StrictMath.log1p.
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x0000_0000_0000_0001),
+        (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        (0x3c8f_ffff_ffff_ffff, 0x3c8f_ffff_ffff_ffff),
+        (0x3c90_0000_0000_0000, 0x3c90_0000_0000_0000),
+        (0x3c90_0000_0000_0001, 0x3c90_0000_0000_0001),
+        (0x3e1f_ffff_ffff_ffff, 0x3e1f_ffff_ff7f_ffff),
+        (0x3e20_0000_0000_0000, 0x3e1f_ffff_ff80_0000),
+        (0x3e20_0000_0000_0001, 0x3e1f_ffff_ff80_0002),
+        (0x3fda_8279_ffff_ffff, 0x3fd6_2e43_471c_5d9d),
+        (0x3fda_827a_0000_0000, 0x3fd6_2e43_471c_5d9e),
+        (0x3fda_827a_0000_0001, 0x3fd6_2e43_471c_5d9f),
+        (0xbfd2_bec2_ffff_ffff, 0xbfd6_2e42_b6d8_163f),
+        (0xbfd2_bec3_0000_0000, 0xbfd6_2e42_b6d8_1640),
+        (0xbfd2_bec3_0000_0001, 0xbfd6_2e42_b6d8_1642),
+        (0x3fd0_0000_0000_0000, 0x3fcc_8ff7_c79a_9a22),
+        (0xbfd0_0000_0000_0000, 0xbfd2_6962_1134_db92),
+        (0x3ff0_0000_0000_0000, 0x3fe6_2e42_fefa_39ef),
+        (0xbfef_ffff_ffff_ffff, 0xc042_5e4f_7b27_37fa),
+        (0xbff0_0000_0000_0000, 0xfff0_0000_0000_0000),
+        (0xbff0_0000_0000_0001, 0xfff8_0000_0000_0000),
+        (0x433f_ffff_ffff_ffff, 0x4042_5e4f_7b27_37fa),
+        (0x4340_0000_0000_0000, 0x4042_5e4f_7b27_37fa),
+        (0x4340_0000_0000_0001, 0x4042_5e4f_7b27_37fa),
+        (0x7fef_ffff_ffff_ffff, 0x4086_2e42_fefa_39ef),
+        (0xffef_ffff_ffff_ffff, 0xfff8_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xfff8_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_5678, 0xfff8_0000_0000_5678),
+    ];
+    for (input, expected) in cases {
+        assert_bits(log1p(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn sinh_matches_openjdk_strict_math_bit_for_bit() {
     // These SINH vectors were generated with OpenJDK 8 StrictMath.sinh.
     let cases = [

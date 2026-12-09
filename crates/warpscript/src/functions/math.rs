@@ -203,7 +203,7 @@ unary_functions! {
     expm1 => "EXPM1", Unary::Double(jmath::expm1);
     log => "LOG", Unary::Double(f64::ln);
     log10 => "LOG10", Unary::Double(f64::log10);
-    log1p => "LOG1P", Unary::Double(f64::ln_1p);
+    log1p => "LOG1P", Unary::Double(jmath::log1p);
     toradians => "TORADIANS", Unary::Double(f64::to_radians);
     todegrees => "TODEGREES", Unary::Double(f64::to_degrees);
     incrementexact => "INCREMENTEXACT", Unary::Long(jmath::increment_exact);

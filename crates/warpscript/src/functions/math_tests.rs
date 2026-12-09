@@ -136,6 +136,10 @@ fn unary_double_functions() {
     assert_top("10 LOG", 2.302585092994046);
     assert_top("1000 LOG10", 3.0);
     assert_top("1e-10 LOG1P", 9.999999999500001E-11);
+    assert_top("0.5 LOG1P", f64::from_bits(0x3fd9_f323_ecbf_984c));
+    assert_top("-0.5 LOG1P", f64::from_bits(0xbfe6_2e42_fefa_39ef));
+    assert_top("-0.0 LOG1P", -0.0);
+    assert_top("-1 LOG1P", f64::NEG_INFINITY);
     assert_top("180 TORADIANS", 3.141592653589793);
     assert_top("1 TORADIANS", 0.017453292519943295);
     assert_top("PI TODEGREES", 180.0);

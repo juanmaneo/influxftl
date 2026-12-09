@@ -71,8 +71,9 @@ configured.
 `java.lang.Math` is allowed to deviate from the correctly rounded result by up to 1 ulp. On
 x86-64, HotSpot uses its own intrinsics for `sin`, `cos`, `tan`, `exp`, `log`, `log10` and
 `pow`, and delegates the other transcendental functions to `StrictMath` (fdlibm 5.3).
-`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `EXPM1`, `HYPOT`, `SINH` and `TANH` follow fdlibm. The remaining functions call
-host math through Rust's `f64` methods, so results may differ from the JDK by 1 ulp and may differ
+`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `EXPM1`, `HYPOT`, `LOG1P`, `SINH` and `TANH` follow
+fdlibm. The remaining functions call host math through Rust's `f64` methods, so results may differ
+from the JDK by 1 ulp and may differ
 between hosts. A historical measurement against OpenJDK 27 on 100 000 random arguments with
 glibc, before these fdlibm ports, found differences in 0.02 % (`TANH`), 0.03 % (`LOG`),
 0.1–0.4 % (`SIN`, `COS`, `TAN`, `EXP`, `EXPM1`, `LOG1P`, `**`, `SINH`, `CBRT`), 2.4 % (`ATAN`),
@@ -88,10 +89,10 @@ bounds match the reference values we test bit for bit, but the same 1 ulp caveat
 
 Pure Rust ports of fdlibm remain planned for the other `StrictMath`-delegated functions, to make
 them bit-identical to the JDK and reproducible across hosts. `ASIN`, `ACOS`, `ATAN`, `ATAN2`,
-`COSH`, `EXPM1`, `HYPOT`, `SINH` and `TANH` follow their fdlibm algorithms and match raw-bit
-reference cases. `COSH` and `SINH` use local ports of fdlibm `exp` and `expm1`; `TANH` also
-uses the local `expm1` port. The seven intrinsified functions will then be equal to `StrictMath`, which HotSpot's
-intrinsics match in about 90–97 % of the cases.
+`COSH`, `EXPM1`, `HYPOT`, `LOG1P`, `SINH` and `TANH` follow their fdlibm algorithms and match
+raw-bit reference cases. `COSH` and `SINH` use local ports of fdlibm `exp` and `expm1`; `TANH` also
+uses the local `expm1` port. The seven intrinsified functions will then be equal to
+`StrictMath`, which HotSpot's intrinsics match in about 90–97 % of the cases.
 
 ### 5.2 `RANGE` with a step overflowing a `LONG`
 
