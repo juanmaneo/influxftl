@@ -20,7 +20,7 @@ use crate::error::stack::StackError;
 use crate::error::{Error, Result};
 use crate::format;
 use crate::functions::{self, Entry};
-use crate::macros::{Callable, Macro, StackFunction, Statement};
+use crate::macros::{AuditStatement, Callable, Macro, StackFunction, Statement};
 use crate::value::{Context, Value};
 
 /// Default maximum recursion level (`DEFAULT_MAX_RECURSION_LEVEL`).
@@ -186,6 +186,8 @@ pub struct Stack {
     /// Macros being defined, innermost last.
     macros: Vec<Vec<Statement>>,
     forced_macro: usize,
+    audit_mode: bool,
+    audit_entries: Vec<AuditEntry>,
     in_comment: bool,
     in_multiline: bool,
     multiline: String,
@@ -241,6 +243,8 @@ impl Stack {
             allow_redefined: true,
             macros: Vec::new(),
             forced_macro: 0,
+            audit_mode: false,
+            audit_entries: Vec::new(),
             in_comment: false,
             in_multiline: false,
             multiline: String::new(),
@@ -682,6 +686,22 @@ impl Stack {
         }
     }
 
+    /// Begin a new parse audit and discard the previous audit records.
+    pub(crate) fn start_audit_mode(&mut self) {
+        self.audit_mode = true;
+        self.audit_entries.clear();
+    }
+
+    /// The audit records as the maps returned by `WSAUDIT`.
+    pub(crate) fn audit_results(&self) -> Value {
+        Value::list(
+            self.audit_entries
+                .iter()
+                .map(AuditEntry::to_value)
+                .collect(),
+        )
+    }
+
     /// The current section name (`SECTION`).
     pub fn section_name(&self) -> &str {
         &self.section_name
@@ -1015,7 +1035,18 @@ impl Stack {
             // End of block comment (possibly reached just above).
             if line[*pos] == '*' && *pos + 1 < len && line[*pos + 1] == '/' {
                 if !self.in_comment {
-                    return Err(StackError::NotInComment.into());
+                    if self.is_auditing_macro() {
+                        let audit_start = audit_offset(line, *pos);
+                        let audit_end = audit_offset(line, *pos + 1);
+                        self.record_audit(
+                            AuditKind::Exception,
+                            &StackError::NotInComment.to_string(),
+                            audit_start,
+                            audit_end,
+                        );
+                    } else {
+                        return Err(StackError::NotInComment.into());
+                    }
                 }
                 if *pos + 2 == len || line[*pos + 2] == ' ' {
                     self.in_comment = false;
@@ -1049,29 +1080,69 @@ impl Stack {
 
             if ch == '"' || ch == '\'' {
                 let sep = ch;
-                let mut string_end = None;
+                let mut closing_quote = None;
+                let mut warn_sep_inclusion = false;
                 if *pos != trimmed - 1 {
                     let mut i = *pos + 1;
                     while i < trimmed {
-                        if line[i] == sep && (i == trimmed - 1 || line[i + 1] == ' ') {
-                            string_end = Some(i);
-                            break;
+                        if line[i] == sep {
+                            if i == trimmed - 1 || line[i + 1] == ' ' {
+                                closing_quote = Some(i);
+                                break;
+                            }
+                            warn_sep_inclusion = true;
                         }
                         i += 1;
                     }
                 }
-                let Some(string_end) = string_end else {
+                let Some(string_end) = closing_quote else {
+                    if self.is_auditing_macro() {
+                        let audit_start = audit_offset(line, *pos);
+                        let audit_end = audit_line_length(line).saturating_sub(1);
+                        self.record_audit(
+                            AuditKind::Exception,
+                            &StackError::UnterminatedString.to_string(),
+                            audit_start,
+                            audit_end,
+                        );
+                        break;
+                    }
                     return Err(StackError::UnterminatedString.into());
                 };
                 *end = string_end;
                 let raw: String = line[*pos + 1..string_end].iter().collect();
-                let decoded = format::url_decode(&raw)?;
+                if warn_sep_inclusion && self.audit_mode {
+                    let warning_start = audit_offset(line, *pos);
+                    let warning_end = audit_offset(line, string_end + 1);
+                    self.record_audit(
+                        AuditKind::Warning,
+                        "Separator found inside the string",
+                        warning_start,
+                        warning_end,
+                    );
+                }
+                let decoded_value = match format::url_decode(&raw) {
+                    Ok(decoded_value) => decoded_value,
+                    Err(audit_decode_error) if self.is_auditing_macro() => {
+                        let audit_start = audit_offset(line, *pos);
+                        let audit_end = audit_offset(line, string_end + 1);
+                        self.record_audit(
+                            AuditKind::Exception,
+                            &audit_decode_error.message(),
+                            audit_start,
+                            audit_end,
+                        );
+                        *pos = string_end + 1;
+                        continue;
+                    }
+                    Err(decode_error) => return Err(decode_error),
+                };
                 if let Some(secure) = self.secure_script.as_mut() {
                     secure.push_str(" '");
-                    secure.push_str(&format::snapshot_encode_readable(&decoded));
+                    secure.push_str(&format::snapshot_encode_readable(&decoded_value));
                     secure.push('\'');
                 } else {
-                    self.emit_value(Value::from(decoded))?;
+                    self.emit_value(Value::from(decoded_value))?;
                 }
                 *pos = string_end + 1;
                 continue;
@@ -1088,6 +1159,16 @@ impl Stack {
             if stmt == MULTILINE_START {
                 let whole: String = line.iter().collect();
                 if whole.trim() != MULTILINE_START {
+                    if self.is_auditing_macro() {
+                        let audit_position = audit_offset(line, *pos);
+                        self.record_audit(
+                            AuditKind::Exception,
+                            &StackError::MultilineNotAlone.to_string(),
+                            audit_position,
+                            audit_position,
+                        );
+                        break;
+                    }
                     return Err(StackError::MultilineNotAlone.into());
                 }
                 self.in_multiline = true;
@@ -1095,7 +1176,26 @@ impl Stack {
                 break;
             }
 
-            self.exec_statement(&stmt)?;
+            let audit_start = audit_offset(line, *pos);
+            let audit_end = audit_offset(line, e);
+            let statement_result = self.exec_statement(&stmt, line, *pos);
+            match statement_result {
+                Ok(()) => {}
+                Err(audit_error) if self.is_auditing_macro() => {
+                    let audit_kind = match audit_error.root_cause() {
+                        Error::Stack(
+                            StackError::UnknownFunction(_) | StackError::RedefinedFunction(_),
+                        ) => AuditKind::Unknown,
+                        _ => AuditKind::Exception,
+                    };
+                    let audit_statement = match audit_kind {
+                        AuditKind::Unknown => stmt,
+                        _ => audit_error.message(),
+                    };
+                    self.record_audit(audit_kind, &audit_statement, audit_start, audit_end);
+                }
+                Err(error) => return Err(error),
+            }
             self.check_depth()?;
             *pos = e;
         }
@@ -1103,7 +1203,7 @@ impl Stack {
     }
 
     /// Handle one non-string statement.
-    fn exec_statement(&mut self, stmt: &str) -> Result<()> {
+    fn exec_statement(&mut self, stmt: &str, line: &[char], start: usize) -> Result<()> {
         if stmt == SECURE_SCRIPT_END {
             let Some(script) = self.secure_script.take() else {
                 return Err(StackError::NotInSecureScript.into());
@@ -1128,6 +1228,10 @@ impl Stack {
                 return Err(StackError::NotInMacro.into());
             }
             let statements = self.macros.pop().unwrap_or_default();
+            if self.audit_mode && (self.macros.is_empty() || self.macros.len() == self.forced_macro)
+            {
+                self.audit_mode = false;
+            }
             let m = Macro::from_statements(statements);
             m.secure.set(self.in_secure_macro);
             return self.emit_value(Value::Macro(Rc::new(m)));
@@ -1161,6 +1265,15 @@ impl Stack {
             return self.emit_value(Value::Boolean(value));
         }
         if let Some(symbol) = stmt.strip_prefix("!$") {
+            if self.audit_mode && !self.macros.is_empty() {
+                let audit_callable = AuditStatement::early_binding(
+                    symbol,
+                    self.audit_line_number(),
+                    audit_offset(line, start),
+                );
+                self.compile(Statement::Call(audit_callable));
+                return Ok(());
+            }
             // Early binding.
             let value = match self.symbols.get(symbol) {
                 Some(value) => value.clone(),
@@ -1179,11 +1292,20 @@ impl Stack {
                 };
                 return self.push_checked(value);
             }
-            self.compile(Statement::Push(Value::from(symbol)));
-            self.compile(Statement::Call(Callable::Native {
-                name: "LOAD",
-                func: functions::symbols::load,
-            }));
+            if self.audit_mode {
+                let audit_callable = AuditStatement::load(
+                    symbol,
+                    self.audit_line_number(),
+                    audit_offset(line, start),
+                );
+                self.compile(Statement::Call(audit_callable));
+            } else {
+                self.compile(Statement::Push(Value::from(symbol)));
+                self.compile(Statement::Call(Callable::Native {
+                    name: "LOAD",
+                    func: functions::symbols::load,
+                }));
+            }
             return Ok(());
         }
         if let Some(symbol) = stmt.strip_prefix('@') {
@@ -1191,20 +1313,38 @@ impl Stack {
                 return self.run(symbol);
             }
             self.compile(Statement::Push(Value::from(symbol)));
-            self.compile(Statement::Call(Callable::Native {
-                name: "RUN",
-                func: functions::symbols::run,
-            }));
+            if self.audit_mode {
+                let audit_callable = AuditStatement::run(
+                    symbol,
+                    self.audit_line_number(),
+                    audit_offset(line, start),
+                );
+                self.compile(Statement::Call(audit_callable));
+            } else {
+                self.compile(Statement::Call(Callable::Native {
+                    name: "RUN",
+                    func: functions::symbols::run,
+                }));
+            }
             return Ok(());
         }
         // A function call.
-        let callable = self.find_function(stmt)?;
-        match callable {
-            Found::Stack(callable) => {
+        let found_function = self.find_function(stmt)?;
+        match found_function {
+            Found::Stack(function) => {
                 if self.macros.is_empty() {
-                    callable.apply(self)
+                    function.apply(self)
+                } else if self.is_auditing_macro() {
+                    let audited_function = AuditStatement::call(
+                        function,
+                        stmt,
+                        self.audit_line_number(),
+                        audit_offset(line, start),
+                    );
+                    self.compile(Statement::Call(audited_function));
+                    Ok(())
                 } else {
-                    self.compile(Statement::Call(callable));
+                    self.compile(Statement::Call(function));
                     Ok(())
                 }
             }
@@ -1228,7 +1368,44 @@ impl Stack {
         self.macros[innermost].push(statement);
     }
 
-    /// The function bound to `name` as a value (`findFunction`): a `DEF`inition first, then
+    fn is_auditing_macro(&self) -> bool {
+        self.audit_mode && self.macros.len() > self.forced_macro
+    }
+
+    fn audit_line_number(&self) -> i64 {
+        match self.line_number {
+            // The line count is bounded by the source's isize::MAX allocation size and fits LONG.
+            Some(line_number) => line_number as i64,
+            None => -1,
+        }
+    }
+
+    fn record_audit(&mut self, kind: AuditKind, statement: &str, position: i64, position_end: i64) {
+        let line_number = self.audit_line_number();
+        self.audit_entries.push(AuditEntry {
+            kind,
+            line: line_number,
+            position,
+            position_end,
+            statement: statement.to_owned(),
+        });
+        if self.is_auditing_macro() {
+            let audited_statement = match kind {
+                AuditKind::Unknown => {
+                    Some(AuditStatement::unknown(statement, line_number, position))
+                }
+                AuditKind::Exception => {
+                    Some(AuditStatement::exception(statement, line_number, position))
+                }
+                AuditKind::Warning => None,
+            };
+            if let Some(callable) = audited_statement {
+                self.compile(Statement::Call(callable));
+            }
+        }
+    }
+
+    /// The function bound to `name` as a value (`findFunction`): `DEF`initions first, then
     /// the WarpLib registry. Stack functions become [`StackFunction`] objects, function
     /// objects (`mapper.sum`…) are returned as is.
     pub fn function_ref(&self, name: &str) -> Result<Value> {
@@ -1396,6 +1573,60 @@ impl Stack {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum AuditKind {
+    Unknown,
+    Exception,
+    Warning,
+}
+
+impl AuditKind {
+    fn name(self) -> &'static str {
+        match self {
+            AuditKind::Unknown => "UNKNOWN",
+            AuditKind::Exception => "WS_EXCEPTION",
+            AuditKind::Warning => "WS_WARNING",
+        }
+    }
+}
+
+struct AuditEntry {
+    kind: AuditKind,
+    line: i64,
+    position: i64,
+    position_end: i64,
+    statement: String,
+}
+
+impl AuditEntry {
+    fn to_value(&self) -> Value {
+        Value::map(IndexMap::from([
+            (Value::from("type"), Value::from(self.kind.name())),
+            (Value::from("line"), Value::Long(self.line)),
+            (Value::from("position"), Value::Long(self.position)),
+            (Value::from("position.end"), Value::Long(self.position_end)),
+            (
+                Value::from("statement"),
+                Value::from(self.statement.as_str()),
+            ),
+        ]))
+    }
+}
+
+fn audit_offset(line: &[char], char_offset: usize) -> i64 {
+    let utf16_offset = line
+        .iter()
+        .take(char_offset)
+        .map(|character| character.len_utf16())
+        .sum::<usize>();
+    // UTF-16 units never exceed a valid Rust string's UTF-8 byte length, bounded by isize::MAX.
+    utf16_offset as i64
+}
+
+fn audit_line_length(line: &[char]) -> i64 {
+    audit_offset(line, line.len())
 }
 
 /// Result of a function lookup.

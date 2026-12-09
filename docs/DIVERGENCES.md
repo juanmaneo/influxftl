@@ -1001,9 +1001,9 @@ instance that did not issue the token (`Invalid token.`), and `RUNNERNONCE` / `R
 which need the runner key of a Warp 10 instance, push `NULL`. The manager switches
 (`UPDATEON`…), the WarpFleet repositories, the accelerator flags and `SETMACROCONFIG` act on
 the stack (attributes and configuration) rather than on a JVM-wide state; `ACCEL.REPORT`
-reports no accelerator; `LOGMSG`, `NOLOG` and `LOGINIT` log nothing; `WSAUDITMODE` does not
-change how scripts are parsed, so `WSAUDIT` returns an empty list. `[[]]` pushes a `LIST`
-where Warp 10 pushes a `java.util.Vector` (`VLIST`).
+reports no accelerator; `LOGMSG`, `NOLOG` and `LOGINIT` log nothing; `WSAUDITMODE` collects
+source-positioned parse warnings and audits the next macro, while top-level statements continue
+to execute normally. `[[]]` pushes a `LIST` where Warp 10 pushes a `java.util.Vector` (`VLIST`).
 
 ## 25. Immutable collections
 

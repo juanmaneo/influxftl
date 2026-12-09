@@ -96,10 +96,7 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("NOLOG", Entry::Stack(|_| Ok(()))),
     ("LOGINIT", Entry::Stack(|_| Ok(()))),
     ("WSAUDIT", Entry::Stack(wsaudit)),
-    (
-        "WSAUDITMODE",
-        Entry::Stack(|s| attribute(s, "audit.mode", true)),
-    ),
+    ("WSAUDITMODE", Entry::Stack(wsauditmode)),
     ("SETMACROCONFIG", Entry::Stack(setmacroconfig)),
     ("PIGSCHEMA", Entry::Stack(pigschema)),
     (
@@ -367,9 +364,16 @@ fn logmsg(stack: &mut Stack) -> Result<()> {
     Ok(())
 }
 
-/// `WSAUDIT`: the audit statements collected while parsing (none: the parser does not audit).
+/// `WSAUDIT`: the source-positioned parser audit statements collected by `WSAUDITMODE`.
 fn wsaudit(stack: &mut Stack) -> Result<()> {
-    stack.push(Value::list(Vec::new()));
+    let audit_results = stack.audit_results();
+    stack.push(audit_results);
+    Ok(())
+}
+
+/// `WSAUDITMODE`: begin collecting parse-time audit statements for the next macro.
+fn wsauditmode(stack: &mut Stack) -> Result<()> {
+    stack.start_audit_mode();
     Ok(())
 }
 

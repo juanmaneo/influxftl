@@ -8,7 +8,9 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
+use crate::error::stack::StackError;
 use crate::error::{Error, Result};
+use crate::format::url_encode;
 use crate::snapshot;
 use crate::stack::Stack;
 use crate::value::{FunctionObject, Value};
@@ -109,6 +111,171 @@ impl Callable {
             Callable::Defined { body, .. } => stack.exec_macro(body),
             Callable::Undefined { name } => Err(Error::usage(name, "is undefined.")),
             Callable::Object(object) => object.apply(stack),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AuditOperation {
+    Call {
+        callable: Callable,
+        line: i64,
+        position: i64,
+    },
+    Failure {
+        message: String,
+    },
+    Load {
+        symbol: String,
+        line: i64,
+        position: i64,
+    },
+    Run {
+        line: i64,
+        position: i64,
+    },
+}
+
+/// A source-positioned statement compiled by `WSAUDITMODE`.
+#[derive(Debug)]
+pub(crate) struct AuditStatement {
+    operation: AuditOperation,
+    diagnostic: String,
+    source: String,
+}
+
+impl AuditStatement {
+    pub(crate) fn call(callable: Callable, statement: &str, line: i64, position: i64) -> Callable {
+        let diagnostic = format!("'{}' FUNCREF", url_encode(statement));
+        let source = callable.snapshot();
+        AuditStatement::as_callable(
+            AuditOperation::Call {
+                callable,
+                line,
+                position,
+            },
+            diagnostic,
+            source,
+        )
+    }
+
+    pub(crate) fn unknown(statement: &str, line: i64, position: i64) -> Callable {
+        let runtime_message =
+            format!("Unknown function {statement} (line {line}, position {position}).");
+        let snapshot_message =
+            format!("Unknown function ({statement}) (line {line}, position {position}).");
+        AuditStatement::failure(runtime_message, &snapshot_message)
+    }
+
+    pub(crate) fn exception(statement: &str, line: i64, position: i64) -> Callable {
+        let runtime_message = format!("{statement} (line {line}, position {position})");
+        let snapshot_message =
+            format!("Exception ({statement}) (line {line}, position {position}).");
+        AuditStatement::failure(runtime_message, &snapshot_message)
+    }
+
+    pub(crate) fn early_binding(symbol: &str, line: i64, position: i64) -> Callable {
+        let message = format!(
+            "WSAUDITMODE does not support early binding. ({symbol}) (line {line}, position {position})."
+        );
+        AuditStatement::failure(message.clone(), &message)
+    }
+
+    pub(crate) fn load(symbol: &str, line: i64, position: i64) -> Callable {
+        let symbol_value = symbol.to_owned();
+        let source = format!("'{}' LOAD", url_encode(&symbol_value));
+        AuditStatement::as_callable(
+            AuditOperation::Load {
+                symbol: symbol_value,
+                line,
+                position,
+            },
+            source.clone(),
+            source,
+        )
+    }
+
+    pub(crate) fn run(symbol: &str, line: i64, position: i64) -> Callable {
+        let source = format!("'{}' RUN", url_encode(symbol));
+        AuditStatement::as_callable(
+            AuditOperation::Run { line, position },
+            source.clone(),
+            source,
+        )
+    }
+
+    fn failure(runtime_message: String, snapshot_message: &str) -> Callable {
+        let source = format!("'{}' MSGFAIL", url_encode(snapshot_message));
+        AuditStatement::as_callable(
+            AuditOperation::Failure {
+                message: runtime_message,
+            },
+            source.clone(),
+            source,
+        )
+    }
+
+    fn as_callable(operation: AuditOperation, diagnostic: String, source: String) -> Callable {
+        Callable::Object(Rc::new(AuditStatement {
+            operation,
+            diagnostic,
+            source,
+        }))
+    }
+}
+
+impl StackObject for AuditStatement {
+    fn name(&self) -> &str {
+        &self.diagnostic
+    }
+
+    fn to_snapshot(&self) -> String {
+        self.source.clone()
+    }
+
+    fn snapshot(&self) -> String {
+        self.to_snapshot()
+    }
+
+    fn apply(&self, stack: &mut Stack) -> Result<()> {
+        match &self.operation {
+            AuditOperation::Call {
+                callable,
+                line,
+                position,
+            } => match callable.apply(stack) {
+                Ok(()) => Ok(()),
+                Err(runtime_error) if runtime_error.is_runtime() => Err(runtime_error),
+                Err(script_error) => Err(Error::with_cause(
+                    format!("Exception (line {line}, position {position})."),
+                    script_error,
+                )),
+            },
+            AuditOperation::Failure { message } => {
+                Err(StackError::AuditStatement(message.clone()).into())
+            }
+            AuditOperation::Load {
+                symbol,
+                line,
+                position,
+            } => match stack.load(symbol) {
+                Some(value) => {
+                    stack.push(value.clone());
+                    Ok(())
+                }
+                None => Err(StackError::AuditStatement(format!(
+                    "Unknown symbol '{symbol}' (line {line}, position {position})."
+                ))
+                .into()),
+            },
+            AuditOperation::Run { line, position } => match crate::functions::symbols::run(stack) {
+                Ok(()) => Ok(()),
+                Err(runtime_error) if runtime_error.is_runtime() => Err(runtime_error),
+                Err(script_error) => Err(Error::with_cause(
+                    format!("Exception (line {line}, position {position})"),
+                    script_error,
+                )),
+            },
         }
     }
 }

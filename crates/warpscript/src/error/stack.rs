@@ -10,6 +10,7 @@ use crate::stack::{
 
 /// A failure of the interpreter.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum StackError {
     /// More elements on the stack than the limit allows.
     #[error(
@@ -132,6 +133,9 @@ pub enum StackError {
     /// A macro that is not defined.
     #[error("Unknown macro '{0}'")]
     UnknownMacro(String),
+    /// An error message emitted by a statement compiled in audit mode.
+    #[error("{0}")]
+    AuditStatement(String),
     /// A forced macro opened inside a forced macro.
     #[error("Already in a forced Macro.")]
     AlreadyForcedMacro,
