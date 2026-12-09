@@ -90,6 +90,7 @@ struct Request {
     method: String,
     path: String,
     body: Vec<u8>,
+    capabilities: Option<String>,
 }
 
 /// The failure of reading a request: the connection, or the request.
@@ -132,6 +133,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
     let mut length = 0;
     let mut content_type = None;
     let mut content_encoding = None;
+    let mut capabilities = None;
     loop {
         let header = read_line(reader, &mut budget)?;
         if header.is_empty() {
@@ -149,6 +151,8 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             content_type = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("content-encoding") {
             content_encoding = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-warp10-capabilities") && capabilities.is_none() {
+            capabilities = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.eq_ignore_ascii_case("chunked")
         {
@@ -187,6 +191,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         method: method.to_owned(),
         path: path.to_owned(),
         body,
+        capabilities,
     })
 }
 
@@ -233,10 +238,25 @@ fn exec(
     script: &[u8],
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
+    capabilities: Option<&str>,
 ) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
+    let capability_tokens: Vec<&str> = capabilities
+        .map(|header| {
+            let mut tokens: Vec<&str> = header.split(',').collect();
+            while tokens.last() == Some(&"") {
+                tokens.pop();
+            }
+            tokens.into_iter().map(str::trim).collect()
+        })
+        .unwrap_or_default();
     let start = Instant::now();
-    let mut response = match exec::execute_with_config(script, datastore, host_config) {
+    let mut response = match exec::execute_with_config_and_capability_tokens(
+        script,
+        datastore,
+        host_config,
+        &capability_tokens,
+    ) {
         Ok(execution) => Response {
             status: 200,
             reason: "OK",
@@ -293,7 +313,12 @@ fn route(
     host_config: &HostConfig,
 ) -> Result<Response, Rejection> {
     match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/api/v0/exec") => exec(&request.body, datastore, host_config),
+        ("POST", "/api/v0/exec") => exec(
+            &request.body,
+            datastore,
+            host_config,
+            request.capabilities.as_deref(),
+        ),
         ("GET", "/health") => Ok(Response::text(200, "OK", "ok")),
         (_, "/api/v0/exec" | "/health") => Err(Rejection::MethodNotAllowed),
         _ => Err(Rejection::NotFound),

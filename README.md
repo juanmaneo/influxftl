@@ -176,11 +176,12 @@ The binary reads these optional settings once at startup and installs them on ev
   source control or command-line arguments; provide it through the environment or a secret
   manager that injects environment variables.
 - `INFLUXFTL_CAPADD_TOKENS`: a JSON object mapping exact token strings to `.cap:` attribute maps,
-  for example `'{"<admin-supplied-token>":{".cap:limits":"enabled"}}'`. `CAPADD` only resolves
-  exact strings present in this configured allowlist. This is not Warp 10 token validation,
-  token decoding, or request authentication. Protect the HTTP endpoint independently and do not
-  use this map as an authentication mechanism. Treat both token strings and capability values as
-  sensitive: do not hardcode or log them, and restrict access to the process environment.
+  for example `'{"<admin-supplied-token>":{".cap:limits":"enabled"}}'`. `CAPADD` and the
+  `/api/v0/exec` `X-Warp10-Capabilities` header only resolve exact strings present in this configured
+  allowlist; the header accepts comma-separated tokens. This is not Warp 10 token validation, token
+  decoding, or request authentication. Protect the HTTP endpoint independently and do not use this
+  map as an authentication mechanism. Treat both token strings and capability values as sensitive:
+  do not hardcode or log them, and restrict access to the process environment.
 
 The JSON variables must contain objects with string values (except `INFLUXFTL_CAPADD_TOKENS`,
 whose values are objects of `.cap:` string attributes). To enable Warp 10-compatible secure scripts,

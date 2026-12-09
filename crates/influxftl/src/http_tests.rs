@@ -2,11 +2,15 @@
 
 //! Tests of the execution endpoint.
 
+use std::ffi::OsString;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
-use super::{Rejection, handle, serve, serve_connections};
+use crate::HostConfig;
+use crate::host::{CAPABILITIES_VARIABLE, CAPADD_TOKENS_VARIABLE};
+
+use super::{Rejection, handle, handle_configured, serve, serve_connections};
 
 /// A connection: the request to read, the answer written (which fails after `writes` calls).
 struct Fake {
@@ -55,6 +59,31 @@ fn answer(request: &[u8]) -> String {
     let mut fake = Fake::new(request);
     handle(&mut fake, None).expect("the connection should not fail");
     String::from_utf8(fake.output).expect("the answer is UTF-8")
+}
+
+fn answer_with_config(request: &[u8], host_config: &HostConfig) -> String {
+    let mut fake = Fake::new(request);
+    handle_configured(&mut fake, None, host_config).expect("the connection should not fail");
+    String::from_utf8(fake.output).expect("the answer is UTF-8")
+}
+
+fn capability_host_config() -> HostConfig {
+    HostConfig::from_lookup(&|name| match name {
+        CAPABILITIES_VARIABLE => Some(OsString::from(r#"{"shared":"host"}"#)),
+        CAPADD_TOKENS_VARIABLE => Some(OsString::from(
+            r#"{"first":{".cap:first":"first",".cap:shared":"token"},"second":{".cap:other":"second"}}"#,
+        )),
+        _ => None,
+    })
+    .expect("the capability configuration should be valid")
+}
+
+fn post_with_capabilities(body: &str, capabilities: &str) -> Vec<u8> {
+    format!(
+        "POST /api/v0/exec HTTP/1.1\r\nHost: x\r\nX-Warp10-Capabilities: {capabilities}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 /// The status line and the body of an answer.
@@ -114,6 +143,28 @@ fn a_script_is_run_and_the_stack_answered() {
         text.contains("Content-Length: 3\r\nConnection: close\r\n"),
         "{text}"
     );
+}
+
+#[test]
+fn capability_header_adds_tokens_without_overriding_host_capabilities() {
+    let request = post_with_capabilities(
+        "'first' CAPGET 'other' CAPGET 'shared' CAPGET",
+        "first, second,",
+    );
+    let text = answer_with_config(&request, &capability_host_config());
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"["host","second","first"]"#)
+    );
+}
+
+#[test]
+fn an_unrecognized_capability_header_token_fails_execution() {
+    let request = post_with_capabilities("'other' CAPGET", "not-configured");
+    let text = answer_with_config(&request, &capability_host_config());
+    let (status, body) = status_and_body(&text);
+    assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+    assert_eq!(body, "invalid token.");
 }
 
 #[test]

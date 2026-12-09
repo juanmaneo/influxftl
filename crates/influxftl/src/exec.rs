@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use warpscript::datastore::Datastore;
+use warpscript::error::platform::PlatformError;
 use warpscript::functions::json::{JsonError, JsonOptions, to_json};
+use warpscript::stack::CAPABILITIES_PREFIX;
 use warpscript::{Error, Stack, Value};
 
 use crate::HostConfig;
@@ -83,9 +85,29 @@ pub fn execute_with_config(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> Result<Execution, ScriptError> {
+    execute_with_config_and_capability_tokens(script, datastore, host_config, &[])
+}
+
+/// Run a script with the host settings and request capability tokens supplied by the caller.
+///
+/// Each token is resolved by the host's configured token resolver. Its `.cap:` attributes are
+/// added without overriding capabilities already present on the stack, as with `CAPADD`.
+///
+/// # Errors
+///
+/// The failure of a capability token, the script, or writing its stack as JSON.
+pub fn execute_with_config_and_capability_tokens(
+    script: &str,
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+    capability_tokens: &[&str],
+) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
     host_config.install(&mut stack);
     stack.set_datastore(datastore);
+    if let Err(err) = add_capability_tokens(&mut stack, capability_tokens) {
+        return Err(ScriptError::of(&err, &stack));
+    }
     stack
         .exec_checked(script)
         .map_err(|err| ScriptError::of(&err, &stack))?;
@@ -109,6 +131,25 @@ pub fn execute_with_config(
         fetched,
     })?;
     Ok(Execution { json, ops, fetched })
+}
+
+/// Grant capabilities carried by tokens resolved by the host.
+fn add_capability_tokens(stack: &mut Stack, tokens: &[&str]) -> Result<(), Error> {
+    for token in tokens {
+        let attributes = stack
+            .token_resolver()
+            .and_then(|resolver| resolver.token_attributes(token))
+            .ok_or(PlatformError::InvalidCapabilityToken)?;
+        for (attribute, value) in attributes {
+            if let Some(name) = attribute.strip_prefix(CAPABILITIES_PREFIX) {
+                stack
+                    .capabilities_mut()
+                    .entry(name.to_owned())
+                    .or_insert(value);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
