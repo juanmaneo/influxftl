@@ -79,6 +79,10 @@ fn fetch() {
         ),
         (r"[ 'tok' 'cpu' { } 3 5 ] FETCH SIZE", Ok(r"[2]")),
         (
+            r"[ 'tok' 'cpu' { 'host' 'a' } 3 5 ] FETCH DROP 'fetch.count' STACKATTRIBUTE",
+            Ok(r"[3]"),
+        ),
+        (
             r"[ 'tok' 'cpu' { 'host' '~a|b' } 3 2 ] FETCH",
             Ok(
                 r#"[[{"c":"cpu","l":{"host":"a"},"a":{},"la":0,"v":[[3,30],[2,20]]},{"c":"cpu","l":{"host":"b"},"a":{},"la":0,"v":[[2,2.5]]}]]"#,

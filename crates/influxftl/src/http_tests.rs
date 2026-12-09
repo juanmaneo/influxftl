@@ -97,6 +97,7 @@ fn a_script_is_run_and_the_stack_answered() {
         "{text}"
     );
     assert!(text.contains("X-Warp10-Ops: 3\r\n"), "{text}");
+    assert!(text.contains("X-Warp10-Fetched: 0\r\n"), "{text}");
     assert!(text.contains("X-Warp10-Elapsed: "), "{text}");
     assert!(
         text.contains("Access-Control-Allow-Origin: *\r\n"),
@@ -170,6 +171,9 @@ fn a_script_that_fails_is_answered_with_its_line_and_message() {
         "{text}"
     );
     assert!(text.contains("X-Warp10-Timeunit: 1000000\r\n"), "{text}");
+    assert!(text.contains("X-Warp10-Ops: "), "{text}");
+    assert!(text.contains("X-Warp10-Fetched: 0\r\n"), "{text}");
+    assert!(text.contains("X-Warp10-Elapsed: "), "{text}");
     assert!(text.contains("X-Warp10-Error-Line: 2\r\n"), "{text}");
     assert!(
         text.contains("X-Warp10-Error-Message: Exception at '"),
@@ -418,6 +422,7 @@ fn the_connections_share_the_datastore() {
         std::sync::Arc::new(warpscript::datastore::MemoryDatastore::new());
     let server = thread::spawn(move || serve(&listener, Some(2), Some(&datastore)));
     let mut answers = Vec::new();
+    let mut fetched_headers = Vec::new();
     for script in [
         "NEWGTS 'cpu' RENAME 1 NaN NaN NaN 5 ADDVALUE 'tok' UPDATE",
         "[ 'tok' 'cpu' { } 9 9 ] FETCH 0 GET VALUES",
@@ -434,10 +439,20 @@ fn the_connections_share_the_datastore() {
             .read_to_string(&mut text)
             .expect("the answer should be read");
         answers.push(status_and_body(&text).1.to_owned());
+        fetched_headers.push(
+            text.lines()
+                .find(|line| line.starts_with("X-Warp10-Fetched: "))
+                .expect("the fetched-count header")
+                .to_owned(),
+        );
     }
     server
         .join()
         .expect("the server should not panic")
         .expect("the connections should be accepted");
     assert_eq!(answers, ["[]", "[[5]]"]);
+    assert_eq!(
+        fetched_headers,
+        ["X-Warp10-Fetched: 0", "X-Warp10-Fetched: 1"]
+    );
 }

@@ -452,6 +452,10 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
         request.series_count = i64::MAX;
     }
     let mut series = datastore(stack, name)?.fetch(&request)?;
+    let fetched_points = series.iter().fold(0_u64, |count, gts| {
+        count.saturating_add(u64::try_from(gts.size()).unwrap_or(u64::MAX))
+    });
+    stack.add_fetched_points(fetched_points);
     if let (Some(set), Some((series_skip, series_count))) = (&metaset, metaset_pagination) {
         series.retain(|gts| {
             set.metadatas.iter().any(|metadata| {

@@ -177,6 +177,7 @@ pub struct Stack {
     /// Hard limits: soft limits cannot be raised above these.
     pub hard_limits: Limits,
     current_ops: u64,
+    fetched_points: u64,
     rec_level: u64,
     section_name: String,
     macro_name: Option<String>,
@@ -232,6 +233,7 @@ impl Stack {
             hard_limits: limits.clone(),
             limits,
             current_ops: 0,
+            fetched_points: 0,
             rec_level: 0,
             section_name: TOP_LEVEL_SECTION.to_owned(),
             macro_name: None,
@@ -723,6 +725,16 @@ impl Stack {
     /// Reset the operation counter (`ATTRIBUTE_OPS`).
     pub fn set_ops(&mut self, ops: u64) {
         self.current_ops = ops;
+    }
+
+    /// Number of datapoints returned by datastore fetches so far.
+    pub fn fetched_points(&self) -> u64 {
+        self.fetched_points
+    }
+
+    /// Add datapoints returned by a datastore fetch.
+    pub fn add_fetched_points(&mut self, count: u64) {
+        self.fetched_points = self.fetched_points.saturating_add(count);
     }
 
     /// Current recursion level.

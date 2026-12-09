@@ -51,6 +51,8 @@ pub const ATTRIBUTE_WRAPPED_STATEMENT_FACTORY: &str = "wrapped.statement.factory
 pub const ATTRIBUTE_CHRONOSTATS: &str = "chronostats";
 /// The pseudo attributes computed by the stack (`getAttribute`).
 pub const ATTRIBUTE_OPS: &str = "stack.ops";
+/// The number of datapoints returned by datastore fetches (`ATTRIBUTE_FETCH_COUNT`).
+pub const ATTRIBUTE_FETCH_COUNT: &str = "fetch.count";
 /// The section name pseudo attribute.
 pub const ATTRIBUTE_SECTION_NAME: &str = "section.name";
 /// The macro name pseudo attribute.
@@ -453,6 +455,9 @@ fn stackattribute(stack: &mut Stack) -> Result<()> {
     )?;
     let value = match &*key {
         ATTRIBUTE_OPS => Value::Long(stack.ops() as i64),
+        ATTRIBUTE_FETCH_COUNT => {
+            Value::Long(i64::try_from(stack.fetched_points()).unwrap_or(i64::MAX))
+        }
         ATTRIBUTE_SECTION_NAME => Value::from(stack.section_name()),
         ATTRIBUTE_MACRO_NAME => stack.macro_name().map_or(Value::Null, Value::from),
         ATTRIBUTE_IN_SECURE_MACRO => Value::Boolean(stack.in_secure_macro()),

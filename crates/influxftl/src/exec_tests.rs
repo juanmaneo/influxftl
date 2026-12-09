@@ -2,7 +2,10 @@
 
 //! Tests of the execution of scripts.
 
-use super::{ScriptError, execute};
+use std::sync::Arc;
+
+use super::execute;
+use warpscript::datastore::{Datastore, MemoryDatastore};
 
 #[test]
 fn the_stack_comes_top_first() {
@@ -29,17 +32,23 @@ fn a_failing_script_reports_its_line() {
 
 #[test]
 fn a_script_left_open_has_no_line() {
-    assert_eq!(
-        execute("<% 1", None).expect_err("unbalanced"),
-        ScriptError {
-            line: None,
-            message: "Unbalanced <% construct.".to_owned()
-        }
-    );
-    assert_eq!(
-        execute("<% 1", None).expect_err("unbalanced").to_string(),
-        "Unbalanced <% construct."
-    );
+    let err = execute("<% 1", None).expect_err("unbalanced");
+    assert_eq!(err.line, None);
+    assert_eq!(err.message, "Unbalanced <% construct.");
+    assert_eq!(err.fetched, 0);
+    assert_eq!(err.to_string(), "Unbalanced <% construct.");
+}
+
+#[test]
+fn executions_count_fetched_datapoints_even_when_the_script_fails() {
+    let datastore: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+    let script = "NEWGTS 'cpu' RENAME 1 NaN NaN NaN 5 ADDVALUE 'tok' UPDATE [ 'tok' 'cpu' { } 9 9 ] FETCH DROP";
+    let execution = execute(script, Some(Arc::clone(&datastore))).expect("the script should run");
+    assert_eq!(execution.fetched, 1);
+
+    let err = execute(&format!("{script} DROP"), Some(datastore))
+        .expect_err("the second DROP should underflow");
+    assert_eq!(err.fetched, 1);
 }
 
 #[test]

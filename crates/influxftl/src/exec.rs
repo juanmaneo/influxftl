@@ -18,6 +18,8 @@ pub struct Execution {
     pub json: String,
     /// The number of operations the script took.
     pub ops: u64,
+    /// The number of datapoints returned by datastore fetches.
+    pub fetched: u64,
 }
 
 /// A script that failed.
@@ -28,6 +30,10 @@ pub struct ScriptError {
     pub line: Option<usize>,
     /// What failed (`Exception at '…' in section […] (…)`).
     pub message: String,
+    /// The number of operations completed before the failure.
+    pub ops: u64,
+    /// The number of datapoints returned by datastore fetches before the failure.
+    pub fetched: u64,
 }
 
 impl ScriptError {
@@ -38,17 +44,17 @@ impl ScriptError {
         }
     }
 
-    /// The line and the message of a failure of the interpreter.
-    fn of(err: &Error) -> ScriptError {
-        match err {
-            Error::Line { line, source } => ScriptError {
-                line: Some(*line),
-                message: source.to_string(),
-            },
-            other => ScriptError {
-                line: None,
-                message: other.to_string(),
-            },
+    /// The line, message and execution metrics of a failure of the interpreter.
+    fn of(err: &Error, stack: &Stack) -> ScriptError {
+        let (line, message) = match err {
+            Error::Line { line, source } => (Some(*line), source.to_string()),
+            other => (None, other.to_string()),
+        };
+        ScriptError {
+            line,
+            message,
+            ops: stack.ops(),
+            fetched: stack.fetched_points(),
         }
     }
 }
@@ -82,13 +88,15 @@ pub fn execute_with_config(
     stack.set_datastore(datastore);
     stack
         .exec_checked(script)
-        .map_err(|err| ScriptError::of(&err))?;
+        .map_err(|err| ScriptError::of(&err, &stack))?;
     // The stack, top first.
     let levels: Vec<Value> = stack.elements().iter().rev().cloned().collect();
     let options = JsonOptions {
         max_size: stack.limits.max_json,
         ..JsonOptions::default()
     };
+    let ops = stack.ops();
+    let fetched = stack.fetched_points();
     let json = to_json(&Value::list(levels), options).map_err(|err| ScriptError {
         line: None,
         message: match err {
@@ -97,11 +105,10 @@ pub fn execute_with_config(
                 "The stack is too deep to be written as JSON, or it references itself.".to_owned()
             }
         },
+        ops,
+        fetched,
     })?;
-    Ok(Execution {
-        json,
-        ops: stack.ops(),
-    })
+    Ok(Execution { json, ops, fetched })
 }
 
 #[cfg(test)]

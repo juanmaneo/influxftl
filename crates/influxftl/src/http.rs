@@ -244,11 +244,24 @@ fn exec(
                 ("Content-Type", "application/json;charset=utf-8".to_owned()),
                 ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
                 ("X-Warp10-Ops", execution.ops.to_string()),
+                ("X-Warp10-Fetched", execution.fetched.to_string()),
             ],
             body: execution.json.into_bytes(),
         },
-        Err(ScriptError { line, message }) => {
+        Err(ScriptError {
+            line,
+            message,
+            ops,
+            fetched,
+        }) => {
             let mut response = Response::text(500, "Internal Server Error", &message);
+            response
+                .headers
+                .push(("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()));
+            response.headers.push(("X-Warp10-Ops", ops.to_string()));
+            response
+                .headers
+                .push(("X-Warp10-Fetched", fetched.to_string()));
             response
                 .headers
                 .push(("X-Warp10-Error-Message", header_value(&message)));
