@@ -433,6 +433,24 @@ fn guard_restores_capabilities_unless_exported() {
 }
 
 #[test]
+fn guard_cannot_revoke_host_defaults() {
+    let mut stack = test_stack();
+    stack.install_default_capabilities(IndexMap::from([(
+        "host".to_owned(),
+        "configured".to_owned(),
+    )]));
+    stack
+        .exec_checked("<% 'host' CAPDEL %> GUARD")
+        .expect("CAPDEL in a guarded macro should succeed");
+    assert_eq!(stack.capability("host"), Some("configured"));
+
+    stack
+        .exec_checked("<% NULL CAPDEL 'host' CAPEXPORT %> GUARD")
+        .expect("exporting a host default should succeed");
+    assert_eq!(stack.capability("host"), Some("configured"));
+}
+
+#[test]
 fn call_checks_the_stack_then_requires_configuration() {
     let _guard = crate::call::TEST_LOCK
         .lock()

@@ -246,6 +246,16 @@ fn capability_header_adds_tokens_without_overriding_host_capabilities() {
 }
 
 #[test]
+fn null_capdel_preserves_host_defaults_from_the_request_context() {
+    let request = post_with_capabilities("NULL CAPDEL NULL CAPGET", "first, second,");
+    let text = answer_with_config(&request, &capability_host_config());
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"[{"shared":"host"}]"#)
+    );
+}
+
+#[test]
 fn expose_headers_stores_case_insensitive_request_headers_as_value_lists() {
     let text = answer(&post_exposing_headers("$requestHeaders 'X-Test' GET"));
     assert_eq!(

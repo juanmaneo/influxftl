@@ -158,7 +158,7 @@ impl HostConfig {
     /// Install these settings on a new interpreter stack.
     pub(crate) fn install(&self, stack: &mut Stack) {
         stack.set_config(self.properties.clone());
-        stack.capabilities_mut().extend(self.capabilities.clone());
+        stack.install_default_capabilities(self.capabilities.clone());
         stack.set_secure_codec(
             self.secure_codec
                 .as_ref()

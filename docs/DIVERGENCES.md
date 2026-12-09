@@ -390,10 +390,10 @@ Capabilities (`CAPGET`, `CAPCHECK`, `CAPDEL`, `CAPADD`, `CAPEXPORT`, and the `ar
 these differences:
 
 - **Source of the capabilities.** Warp 10 reads them from the `.cap:` attributes of the token
-  of the request (and from the `warp.capabilities.default` configuration). Here the host
-  installs them on the stack (`Stack::capabilities_mut`) before running the script. Default
-  capabilities merged there by the host can be revoked by `CAPDEL`; in Warp 10 the defaults
-  survive `CAPDEL`.
+  of the request (and from the `warp.capabilities.default` configuration). Here the host installs
+  defaults with `Stack::install_default_capabilities` before merging request-token grants. Default
+  values take precedence over token grants and survive `CAPDEL`, including `NULL CAPDEL`, as in
+  Warp 10.
 - **`CAPADD`** needs a `TokenResolver` installed by the host (`Stack::set_token_resolver`) to
   decode tokens; without one every token is `invalid token.`, like an undecodable token in
   Warp 10.

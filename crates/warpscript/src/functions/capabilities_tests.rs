@@ -112,6 +112,29 @@ fn capdel() {
     assert_fails("CAPDEL", "Empty stack.");
 }
 
+#[test]
+fn capdel_preserves_host_defaults() {
+    let mut stack = granted(&[("token", "request")]);
+    stack.install_default_capabilities(IndexMap::from([(
+        "host".to_owned(),
+        "configured".to_owned(),
+    )]));
+
+    stack
+        .exec_checked("'host' CAPDEL")
+        .expect("deleting a host default should succeed");
+    assert_eq!(run(&mut stack, "'host' CAPGET"), Value::from("configured"));
+    stack
+        .exec_checked("[ 'host' ] CAPDEL")
+        .expect("deleting a host default from a list should succeed");
+    assert_eq!(run(&mut stack, "'host' CAPGET"), Value::from("configured"));
+    assert_eq!(run(&mut stack, "'token' CAPCHECK"), Value::Boolean(true));
+    assert_eq!(
+        run(&mut stack, "NULL CAPDEL NULL CAPGET"),
+        map(&[("host", Value::from("configured"))])
+    );
+}
+
 /// A resolver knowing a single token with two capabilities and one plain attribute.
 struct OneToken;
 

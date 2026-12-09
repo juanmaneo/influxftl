@@ -6,8 +6,8 @@
 //!
 //! Capabilities are `STRING` → `STRING` attributes granted by the token a script runs with;
 //! functions such as `ARGON2` or `MAXOPS` consult them to allow more than the defaults. The
-//! host installs them with [`Stack::capabilities_mut`]; default capabilities
-//! (`warp.capabilities.default`) are merged there too (see `docs/DIVERGENCES.md`).
+//! host installs defaults with [`Stack::install_default_capabilities`]; token grants are merged
+//! into the same effective map without overriding existing capabilities.
 
 use indexmap::IndexMap;
 
@@ -82,17 +82,15 @@ fn capcheck(stack: &mut Stack) -> Result<()> {
 /// `CAPDEL`: revoke a capability, a `LIST` of capabilities, or all of them for `NULL`.
 fn capdel(stack: &mut Stack) -> Result<()> {
     match stack.pop()? {
-        Value::String(name) => {
-            stack.capabilities_mut().shift_remove(&*name);
-        }
+        Value::String(name) => stack.revoke_capability(&name),
         Value::List(names) => {
             for name in names.borrow().iter() {
                 if let Value::String(name) = name {
-                    stack.capabilities_mut().shift_remove(&**name);
+                    stack.revoke_capability(name);
                 }
             }
         }
-        Value::Null => stack.capabilities_mut().clear(),
+        Value::Null => stack.revoke_non_default_capabilities(),
         _ => {
             return Err(fail(
                 "CAPDEL",

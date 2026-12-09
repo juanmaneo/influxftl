@@ -9,6 +9,7 @@
 //! therefore lives on the stack and spans lines, exactly like in Warp 10.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -200,8 +201,10 @@ pub struct Stack {
     /// The datastore the datastore functions (`FETCH`, `FIND`…) work on, when one is connected.
     datastore: Option<Arc<dyn Datastore>>,
     config: IndexMap<String, String>,
-    /// Capabilities granted to the script (`Capabilities`), set by the host from the token.
+    /// Effective capabilities granted to the script (`Capabilities`).
     capabilities: IndexMap<String, String>,
+    /// Names of host defaults, which script-level `CAPDEL` cannot revoke.
+    default_capability_names: HashSet<String>,
     /// Capabilities a `GUARD`ed macro exports to its caller (`EXPORTED_CAPABILITIES_ATTR`);
     /// `None` outside `GUARD`. `None` entries stand for Java's `null` name.
     exported_capabilities: Option<Vec<Option<String>>>,
@@ -256,6 +259,7 @@ impl Stack {
             secure_codec: None,
             datastore: None,
             capabilities: IndexMap::new(),
+            default_capability_names: HashSet::new(),
             exported_capabilities: None,
             token_resolver: None,
             interactive_writer: None,
@@ -570,9 +574,30 @@ impl Stack {
         &self.capabilities
     }
 
-    /// Mutable access to the capabilities, for the host (token attributes) and for `CAPDEL`.
+    /// Install the host's default capabilities, which WarpScript `CAPDEL` cannot revoke.
+    pub fn install_default_capabilities(&mut self, defaults: IndexMap<String, String>) {
+        self.default_capability_names
+            .extend(defaults.keys().cloned());
+        self.capabilities.extend(defaults);
+    }
+
+    /// Mutable access to effective capabilities. Script-level `CAPDEL` uses the
+    /// default-preserving revocation methods instead.
     pub fn capabilities_mut(&mut self) -> &mut IndexMap<String, String> {
         &mut self.capabilities
+    }
+
+    /// Revoke a named capability unless it is a host default (`CAPDEL`).
+    pub(crate) fn revoke_capability(&mut self, name: &str) {
+        if !self.default_capability_names.contains(name) {
+            self.capabilities.shift_remove(name);
+        }
+    }
+
+    /// Revoke every non-default capability (`NULL CAPDEL`).
+    pub(crate) fn revoke_non_default_capabilities(&mut self) {
+        let defaults = &self.default_capability_names;
+        self.capabilities.retain(|name, _| defaults.contains(name));
     }
 
     /// The capabilities exported by the running `GUARD`ed macro, `None` outside `GUARD`.

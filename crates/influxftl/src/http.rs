@@ -762,3 +762,7 @@ fn serve_connections_configured(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod http_tests;
