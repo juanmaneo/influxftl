@@ -393,10 +393,10 @@ fn a_script_that_fails_is_answered_with_its_line_and_message() {
 }
 
 #[test]
-fn a_failure_without_a_line_has_no_line_header() {
+fn a_failure_without_a_line_reports_line_zero() {
     let text = answer(&post("/api/v0/exec", "<% 1"));
     assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
-    assert!(!text.contains("X-Warp10-Error-Line:"), "{text}");
+    assert!(text.contains("X-Warp10-Error-Line: 0\r\n"), "{text}");
     assert!(
         text.contains("X-Warp10-Error-Message: Unbalanced <% construct.\r\n"),
         "{text}"

@@ -469,11 +469,10 @@ fn exec(
             response
                 .headers
                 .push(("X-Warp10-Error-Message".to_owned(), header_value(&message)));
-            if let Some(line) = line {
-                response
-                    .headers
-                    .push(("X-Warp10-Error-Line".to_owned(), line.to_string()));
-            }
+            response.headers.push((
+                "X-Warp10-Error-Line".to_owned(),
+                line.unwrap_or(0).to_string(),
+            ));
             (response, response_headers)
         }
     };
