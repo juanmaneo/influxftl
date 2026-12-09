@@ -71,9 +71,9 @@ configured.
 `java.lang.Math` is allowed to deviate from the correctly rounded result by up to 1 ulp. On
 x86-64, HotSpot uses its own intrinsics for `sin`, `cos`, `tan`, `exp`, `log`, `log10` and
 `pow`, and delegates the other transcendental functions to `StrictMath` (fdlibm 5.3). `ASIN`,
-`ACOS`, `ATAN`, `ATAN2` and `HYPOT` now follow fdlibm; for the others, the port calls the host C
-library through Rust's `f64` methods, so results may differ from the JDK by 1 ulp and may differ between
-hosts. Measured against OpenJDK 27 on 100 000 random arguments with glibc, before the fdlibm
+`ACOS`, `ATAN`, `ATAN2`, `COSH` and `HYPOT` follow fdlibm. The remaining functions call host
+math through Rust's `f64` methods, so results may differ from the JDK by 1 ulp and may differ
+between hosts. Measured against OpenJDK 27 on 100 000 random arguments with glibc, before the fdlibm
 ports, the results differed in 0.02 % (`TANH`), 0.03 % (`LOG`), 0.1–0.4 % (`SIN`, `COS`, `TAN`,
 `EXP`, `EXPM1`, `LOG1P`, `**`, `SINH`, `CBRT`), 2.4 % (`ATAN`), 8.6–8.8 % (`ATAN2`, `LOG10`)
 and 11.6–13.1 % (`HYPOT`, `COSH`, `ASIN`, `ACOS`) of cases. These are historical grouped
@@ -86,10 +86,11 @@ The Commons Math `erfInv` used by `NBOUNDS` calls `FastMath.log`, ported as `f64
 bounds match the reference values we test bit for bit, but the same 1 ulp caveat applies.
 
 Pure Rust ports of fdlibm remain planned for the other `StrictMath`-delegated functions, to make
-them bit-identical to the JDK and reproducible across hosts. `ASIN`, `ACOS`, `ATAN`, `ATAN2` and
-`HYPOT` follow fdlibm's `e_asin.c`, `e_acos.c`, `s_atan.c`, `e_atan2.c` and `e_hypot.c` algorithms
-and match raw-bit reference cases. The seven intrinsified functions will then be equal to
-`StrictMath`, which HotSpot's intrinsics match in about 90–97 % of the cases.
+them bit-identical to the JDK and reproducible across hosts. `ASIN`, `ACOS`, `ATAN`, `ATAN2`,
+`COSH` and `HYPOT` follow their fdlibm algorithms and match raw-bit reference cases. `COSH` uses
+local ports of fdlibm `exp` and `expm1` for its internal exponential helpers. The seven
+intrinsified functions will then be equal to `StrictMath`, which HotSpot's intrinsics match in
+about 90–97 % of the cases.
 
 ### 5.2 `RANGE` with a step overflowing a `LONG`
 

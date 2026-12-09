@@ -523,6 +523,35 @@ fn atan2_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn cosh_matches_openjdk_strict_math_bit_for_bit() {
+    // These COSH vectors were generated with OpenJDK 8 StrictMath.cosh.
+    let cases = [
+        (0x0000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x3ff0_0000_0000_0000),
+        (0x3c80_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x3fe0_0000_0000_0000, 0x3ff2_0ac1_862a_e8d0),
+        (0x3fd6_2e42_fefa_39ef, 0x3ff0_f876_ccdf_6cd9),
+        (0x3fd6_2e42_fefa_39f0, 0x3ff0_f876_ccdf_6cda),
+        (0x3ff0_0000_0000_0000, 0x3ff8_b075_51d9_f551),
+        (0xbff0_0000_0000_0000, 0x3ff8_b075_51d9_f551),
+        (0x4000_0000_0000_0000, 0x400e_18fa_0df2_d9bc),
+        (0x4035_ffff_ffff_ffff, 0x41da_b5ad_b9c4_35e5),
+        (0x4036_0000_0000_0000, 0x41da_b5ad_b9c4_3600),
+        (0x4036_0000_0000_0001, 0x41da_b5ad_b9c4_361a),
+        (0x4086_2e42_fefa_39ef, 0x7fdf_ffff_ffff_ff2a),
+        (0x4086_33ce_8fb9_f87d, 0x7fef_ffff_ffff_fd3b),
+        (0x4086_33ce_8fb9_f87e, 0x7ff0_0000_0000_0000),
+        (0xc086_33ce_8fb9_f87e, 0x7ff0_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+    ];
+    for (input, expected) in cases {
+        assert_bits(cosh(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn hypot_matches_openjdk_strict_math_bit_for_bit() {
     // These HYPOT vectors were generated with OpenJDK 8 StrictMath.hypot.
     let cases = [

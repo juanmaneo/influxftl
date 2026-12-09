@@ -1,8 +1,9 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan`, `atan2`, `hypot` and `ieee_remainder` follow the algorithms of fdlibm's
-// e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_hypot.c and e_remainder.c:
-//   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot` and `ieee_remainder` follow the algorithms of
+// fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c and
+// e_remainder.c:
+//   Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
 //   provided that this notice is preserved.
@@ -552,6 +553,245 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         2 => PI - (angle - PI_LO),
         _ => (angle - PI_LO) - PI,
     }
+}
+
+/// fdlibm `__ieee754_exp`, used by `COSH` to match `StrictMath` across hosts.
+fn fdlibm_exp(mut x: f64) -> f64 {
+    const ONE: f64 = 1.0;
+    const HUGE: f64 = 1.0e300;
+    const TWO_M1000: f64 = f64::from_bits(0x0170_0000_0000_0000);
+    const OVERFLOW_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
+    const UNDERFLOW_THRESHOLD: f64 = f64::from_bits(0xc087_4910_d52d_3051);
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    const INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+    const P1: f64 = f64::from_bits(0x3fc5_5555_5555_553e);
+    const P2: f64 = f64::from_bits(0xbf66_c16c_16be_bd93);
+    const P3: f64 = f64::from_bits(0x3f11_566a_af25_de2c);
+    const P4: f64 = f64::from_bits(0xbebb_bd41_c5d2_6bf1);
+    const P5: f64 = f64::from_bits(0x3e66_3769_72be_a4d0);
+
+    let bits = x.to_bits();
+    let high_word = ((bits >> 32) & 0x7fff_ffff) as u32;
+    let sign = (bits >> 63) as u32;
+
+    if high_word >= 0x4086_2e42 {
+        if high_word >= 0x7ff0_0000 {
+            if high_word & 0x000f_ffff != 0 || bits as u32 != 0 {
+                return x + x;
+            }
+            return if sign == 0 { x } else { 0.0 };
+        }
+        if x > OVERFLOW_THRESHOLD {
+            return HUGE * HUGE;
+        }
+        if x < UNDERFLOW_THRESHOLD {
+            return TWO_M1000 * TWO_M1000;
+        }
+    }
+
+    let (k, hi, lo);
+    if high_word > 0x3fd6_2e42 {
+        if high_word < 0x3ff0_a2b2 {
+            if sign == 0 {
+                hi = x - LN2_HI;
+                lo = LN2_LO;
+                k = 1;
+            } else {
+                hi = x + LN2_HI;
+                lo = -LN2_LO;
+                k = -1;
+            }
+        } else {
+            k = (INV_LN2 * x + if sign == 0 { 0.5 } else { -0.5 }) as i32;
+            let t = f64::from(k);
+            hi = x - t * LN2_HI;
+            lo = t * LN2_LO;
+        }
+        x = hi - lo;
+    } else if high_word < 0x3e30_0000 {
+        return ONE + x;
+    } else {
+        k = 0;
+        hi = 0.0;
+        lo = 0.0;
+    }
+
+    let square = x * x;
+    let correction =
+        x - square * (P1 + square * (P2 + square * (P3 + square * (P4 + square * P5))));
+    let mut y = if k == 0 {
+        return ONE - ((x * correction) / (correction - 2.0) - x);
+    } else {
+        ONE - (lo - (x * correction) / (2.0 - correction) - hi)
+    };
+
+    let y_high = (y.to_bits() >> 32) as u32;
+    let exponent_adjustment = if k >= -1021 { k } else { k + 1000 };
+    y = with_high_word(
+        y,
+        y_high.wrapping_add((exponent_adjustment as u32) << 20) as i32,
+    );
+    if k < -1021 { y * TWO_M1000 } else { y }
+}
+
+/// fdlibm `expm1`, used by `COSH` to avoid loss of precision near zero.
+// Keep fdlibm's compact symbols to make arithmetic review against `s_expm1.c` direct.
+#[allow(clippy::many_single_char_names)]
+fn fdlibm_expm1(x: f64) -> f64 {
+    const ONE: f64 = 1.0;
+    const HUGE: f64 = 1.0e300;
+    const TINY: f64 = 1.0e-300;
+    const OVERFLOW_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    const INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+    const Q1: f64 = f64::from_bits(0xbfa1_1111_1111_10f4);
+    const Q2: f64 = f64::from_bits(0x3f5a_01a0_19fe_5585);
+    const Q3: f64 = f64::from_bits(0xbf14_ce19_9eaa_dbb7);
+    const Q4: f64 = f64::from_bits(0x3ed0_cfca_86e6_5239);
+    const Q5: f64 = f64::from_bits(0xbe8a_fdb7_6e09_c32d);
+
+    let bits = x.to_bits();
+    let high_word = (bits >> 32) as u32;
+    let sign = high_word & 0x8000_0000;
+    let absolute_high_word = high_word & 0x7fff_ffff;
+
+    if absolute_high_word >= 0x4043_687a {
+        if absolute_high_word >= 0x4086_2e42 {
+            if absolute_high_word >= 0x7ff0_0000 {
+                if absolute_high_word & 0x000f_ffff != 0 || bits as u32 != 0 {
+                    return x + x;
+                }
+                return if sign == 0 { x } else { -1.0 };
+            }
+            if x > OVERFLOW_THRESHOLD {
+                return HUGE * HUGE;
+            }
+        }
+        if sign != 0 && x + TINY < 0.0 {
+            return TINY - ONE;
+        }
+    }
+
+    let (k, c, reduced_x);
+    if absolute_high_word > 0x3fd6_2e42 {
+        let hi;
+        let lo;
+        if absolute_high_word < 0x3ff0_a2b2 {
+            if sign == 0 {
+                hi = x - LN2_HI;
+                lo = LN2_LO;
+                k = 1;
+            } else {
+                hi = x + LN2_HI;
+                lo = -LN2_LO;
+                k = -1;
+            }
+        } else {
+            k = (INV_LN2 * x + if sign == 0 { 0.5 } else { -0.5 }) as i32;
+            let t = f64::from(k);
+            hi = x - t * LN2_HI;
+            lo = t * LN2_LO;
+        }
+        reduced_x = hi - lo;
+        c = (hi - reduced_x) - lo;
+    } else if absolute_high_word < 0x3c90_0000 {
+        let rounded = HUGE + x;
+        return x - (rounded - (HUGE + x));
+    } else {
+        k = 0;
+        c = 0.0;
+        reduced_x = x;
+    }
+
+    let half_x = 0.5 * reduced_x;
+    let half_square = reduced_x * half_x;
+    let polynomial = ONE
+        + half_square
+            * (Q1
+                + half_square * (Q2 + half_square * (Q3 + half_square * (Q4 + half_square * Q5))));
+    let t = 3.0 - polynomial * half_x;
+    let mut e = half_square * ((polynomial - t) / (6.0 - reduced_x * t));
+    if k == 0 {
+        return reduced_x - (reduced_x * e - half_square);
+    }
+
+    e = reduced_x * (e - c) - c;
+    e -= half_square;
+    if k == -1 {
+        return 0.5 * (reduced_x - e) - 0.5;
+    }
+    if k == 1 {
+        return if reduced_x < -0.25 {
+            -2.0 * (e - (reduced_x + 0.5))
+        } else {
+            ONE + 2.0 * (reduced_x - e)
+        };
+    }
+
+    let result;
+    if k <= -2 || k > 56 {
+        let y = ONE - (e - reduced_x);
+        result = with_high_word(
+            y,
+            ((y.to_bits() >> 32) as u32).wrapping_add((k as u32) << 20) as i32,
+        );
+        return result - ONE;
+    }
+
+    let t = if k < 20 {
+        with_high_word(ONE, 0x3ff0_0000 - (0x0020_0000 >> k))
+    } else {
+        with_high_word(ONE, (0x3ff - k) << 20)
+    };
+    let y = if k < 20 {
+        t - (e - reduced_x)
+    } else {
+        reduced_x - (e + t) + ONE
+    };
+    with_high_word(
+        y,
+        ((y.to_bits() >> 32) as u32).wrapping_add((k as u32) << 20) as i32,
+    )
+}
+
+/// `StrictMath.cosh` (fdlibm `__ieee754_cosh`).
+pub fn cosh(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let high_word = ((bits >> 32) & 0x7fff_ffff) as u32;
+
+    if high_word >= 0x7ff0_0000 {
+        return x * x;
+    }
+
+    let absolute = x.abs();
+    if high_word < 0x3fd6_2e43 {
+        let difference = fdlibm_expm1(absolute);
+        let sum = 1.0 + difference;
+        if high_word < 0x3c80_0000 {
+            return sum;
+        }
+        return 1.0 + (difference * difference) / (sum + sum);
+    }
+
+    if high_word < 0x4036_0000 {
+        let exponential = fdlibm_exp(absolute);
+        return 0.5 * exponential + 0.5 / exponential;
+    }
+
+    if high_word < 0x4086_2e42 {
+        return 0.5 * fdlibm_exp(absolute);
+    }
+
+    let low_word = bits as u32;
+    if high_word < 0x4086_33ce || high_word == 0x4086_33ce && low_word <= 0x8fb9_f87d {
+        let exponential = fdlibm_exp(0.5 * absolute);
+        let half_exponential = 0.5 * exponential;
+        return half_exponential * exponential;
+    }
+
+    1.0e300 * 1.0e300
 }
 
 /// Return the high word of `value` replaced by `high_word`, preserving its low word.

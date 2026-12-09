@@ -181,7 +181,7 @@ fn srand(stack: &mut Stack) -> Result<()> {
 unary_functions! {
     abs => "ABS", Unary::Both(jmath::abs_long, f64::abs);
     cos => "COS", Unary::Double(f64::cos);
-    cosh => "COSH", Unary::Double(f64::cosh);
+    cosh => "COSH", Unary::Double(jmath::cosh);
     acos => "ACOS", Unary::Double(jmath::acos);
     sin => "SIN", Unary::Double(f64::sin);
     sinh => "SINH", Unary::Double(f64::sinh);
