@@ -2,7 +2,7 @@
 
 #![allow(clippy::float_cmp)]
 
-//! Reference values below were produced with OpenJDK 27 (`java.lang.Math`).
+//! Reference values below were produced with OpenJDK 27 (`java.lang.StrictMath` and `java.lang.Math`).
 
 use crate::jmath::*;
 
@@ -162,6 +162,42 @@ fn scalb_matches_java() {
     assert_bits(scalb(0.75, -1023), f64::from_bits(0x0006_0000_0000_0000));
     assert_bits(scalb(1.0, -1023), f64::from_bits(0x0008_0000_0000_0000));
     assert_bits(scalb(1.5, 1023), f64::from_bits(0x7FE8_0000_0000_0000));
+}
+
+#[test]
+fn asin_matches_openjdk_strict_math_bit_for_bit() {
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x0000_0000_0000_0001),
+        (0x000f_ffff_ffff_ffff, 0x000f_ffff_ffff_ffff),
+        (0x0010_0000_0000_0000, 0x0010_0000_0000_0000),
+        (0x3e3f_ffff_ffff_ffff, 0x3e3f_ffff_ffff_ffff),
+        (0x3e40_0000_0000_0000, 0x3e40_0000_0000_0000),
+        (0x3e40_0000_0000_0001, 0x3e40_0000_0000_0001),
+        (0x3fdf_ffff_ffff_ffff, 0x3fe0_c152_382d_7365),
+        (0x3fe0_0000_0000_0000, 0x3fe0_c152_382d_7366),
+        (0x3fe0_0000_0000_0001, 0x3fe0_c152_382d_7367),
+        (0x3fef_3332_ffff_ffff, 0x3ff5_8c2a_e9ab_49e8),
+        (0x3fef_3333_0000_0000, 0x3ff5_8c2a_e9ab_49ea),
+        (0x3fef_3333_0000_0001, 0x3ff5_8c2a_e9ab_49ec),
+        (0x3fef_ffff_0000_0000, 0x3ff9_1dfb_5441_826e),
+        (0x3fe6_6666_6666_6666, 0x3fe8_d00e_692a_fd95),
+        (0x3fec_cccc_cccc_cccd, 0x3ff1_ea93_705f_a172),
+        (0x3fef_ffff_ffff_fffe, 0x3ff9_21fb_4e9c_057f),
+        (0x3fef_ffff_ffff_ffff, 0x3ff9_21fb_5044_2d18),
+        (0x3ff0_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x3ff0_0000_0000_0001, 0xfff8_0000_0000_0000),
+        (0xbfe0_0000_0000_0000, 0xbfe0_c152_382d_7366),
+        (0xbfef_ffff_ffff_ffff, 0xbff9_21fb_5044_2d18),
+        (0xbff0_0000_0000_0000, 0xbff9_21fb_5444_2d18),
+        (0x7ff0_0000_0000_0000, 0xfff8_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xfff8_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+    ];
+    for (input, expected) in cases {
+        assert_bits(asin(f64::from_bits(input)), f64::from_bits(expected));
+    }
 }
 
 #[test]

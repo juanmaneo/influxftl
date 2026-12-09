@@ -70,22 +70,24 @@ configured.
 
 `java.lang.Math` is allowed to deviate from the correctly rounded result by up to 1 ulp. On
 x86-64, HotSpot uses its own intrinsics for `sin`, `cos`, `tan`, `exp`, `log`, `log10` and
-`pow`, and delegates the other transcendental functions to `StrictMath` (fdlibm 5.3). The port
-currently calls the host C library through Rust's `f64` methods, so results may differ from
-the JDK by 1 ulp, and may differ between hosts. Measured against OpenJDK 27 on 100 000 random
-arguments with glibc, the results differ in 0.02 % (`TANH`), 0.03 % (`LOG`), 0.1–0.4 % (`SIN`,
-`COS`, `TAN`, `EXP`, `EXPM1`, `LOG1P`, `**`, `SINH`, `CBRT`), 2.4 % (`ATAN`), 8.6–8.8 % (`ATAN2`,
-`LOG10`) and 11.6–13.1 % (`HYPOT`, `COSH`, `ASIN`, `ACOS`) of the cases. `SQRT`, `FLOOR`,
-`CEIL`, `RINT`, `ROUND`, `ULP`, `NEXTUP`, `NEXTDOWN`, `NEXTAFTER`, `COPYSIGN`, `SCALB`,
-`GETEXPONENT`, `IEEEREMAINDER`, `SIGNUM`, `ABS`, `MAX`, `MIN`, `TORADIANS` and `TODEGREES` are
-exact and match the JDK bit for bit.
+`pow`, and delegates the other transcendental functions to `StrictMath` (fdlibm 5.3). Except for
+`ASIN`, which now follows fdlibm, the port calls the host C library through Rust's `f64` methods,
+so results may differ from the JDK by 1 ulp and may differ between hosts. Measured against
+OpenJDK 27 on 100 000 random arguments with glibc, before the `ASIN` port, the results differed
+in 0.02 % (`TANH`), 0.03 % (`LOG`), 0.1–0.4 % (`SIN`, `COS`, `TAN`, `EXP`, `EXPM1`, `LOG1P`,
+`**`, `SINH`, `CBRT`), 2.4 % (`ATAN`), 8.6–8.8 % (`ATAN2`, `LOG10`) and 11.6–13.1 % (`HYPOT`,
+`COSH`, `ASIN`, `ACOS`) of cases. These are historical grouped figures; the `ASIN` result was not
+remeasured after the port. `SQRT`, `FLOOR`, `CEIL`, `RINT`, `ROUND`, `ULP`, `NEXTUP`, `NEXTDOWN`,
+`NEXTAFTER`, `COPYSIGN`, `SCALB`, `GETEXPONENT`, `IEEEREMAINDER`, `SIGNUM`, `ABS`, `MAX`, `MIN`,
+`TORADIANS` and `TODEGREES` are exact and match the JDK bit for bit.
 
 The Commons Math `erfInv` used by `NBOUNDS` calls `FastMath.log`, ported as `f64::ln`; the
 bounds match the reference values we test bit for bit, but the same 1 ulp caveat applies.
 
-Planned: a pure Rust port of fdlibm (the `StrictMath` specification) will make the
-`StrictMath`-delegated functions bit-identical to the JDK and every result reproducible across
-hosts; the seven intrinsified functions will then be equal to `StrictMath`, which HotSpot's
+A pure Rust port of fdlibm (the `StrictMath` specification) remains planned for the other
+`StrictMath`-delegated functions, to make them bit-identical to the JDK and reproducible across
+hosts. `ASIN` follows fdlibm's `e_asin.c` algorithm and matches OpenJDK 27 bit for bit in the
+tested cases. The seven intrinsified functions will then be equal to `StrictMath`, which HotSpot's
 intrinsics match in about 90–97 % of the cases.
 
 ### 5.2 `RANGE` with a step overflowing a `LONG`

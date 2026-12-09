@@ -176,8 +176,9 @@ license:
 fdlibm — Sun Microsystems permissive notice
 ========================================================================
 
-The IEEE remainder of crates/warpscript/src/jmath.rs follows the algorithm
-of e_remainder.c from fdlibm (https://www.netlib.org/fdlibm/):
+`ASIN` and `IEEEREMAINDER` in crates/warpscript/src/jmath.rs follow the
+algorithms of e_asin.c and e_remainder.c from fdlibm
+(https://www.netlib.org/fdlibm/):
 
    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 

@@ -185,7 +185,7 @@ unary_functions! {
     acos => "ACOS", Unary::Double(f64::acos);
     sin => "SIN", Unary::Double(f64::sin);
     sinh => "SINH", Unary::Double(f64::sinh);
-    asin => "ASIN", Unary::Double(f64::asin);
+    asin => "ASIN", Unary::Double(jmath::asin);
     tan => "TAN", Unary::Double(f64::tan);
     tanh => "TANH", Unary::Double(f64::tanh);
     atan => "ATAN", Unary::Double(f64::atan);
