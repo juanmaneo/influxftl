@@ -552,6 +552,38 @@ fn cosh_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn tanh_matches_openjdk_strict_math_bit_for_bit() {
+    // These TANH vectors were generated with OpenJDK 8 StrictMath.tanh.
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x0000_0000_0000_0001),
+        (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        (0x3c6f_ffff_ffff_ffff, 0x3c6f_ffff_ffff_ffff),
+        (0x3c70_0000_0000_0000, 0x3c70_0000_0000_0000),
+        (0x3c7f_ffff_ffff_ffff, 0x3c7f_ffff_ffff_ffff),
+        (0x3c80_0000_0000_0000, 0x3c80_0000_0000_0000),
+        (0x3c80_0000_0000_0001, 0x3c80_0000_0000_0001),
+        (0x3fd0_0000_0000_0000, 0x3fcf_597e_a69a_1c86),
+        (0xbfd0_0000_0000_0000, 0xbfcf_597e_a69a_1c86),
+        (0x3fef_ffff_ffff_ffff, 0x3fe8_5efa_b514_f394),
+        (0x3ff0_0000_0000_0000, 0x3fe8_5efa_b514_f394),
+        (0x3ff0_0000_0000_0001, 0x3fe8_5efa_b514_f395),
+        (0x4035_ffff_ffff_ffff, 0x3ff0_0000_0000_0000),
+        (0x4036_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x4036_0000_0000_0001, 0x3ff0_0000_0000_0000),
+        (0x404e_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_5678, 0xfff8_0000_0000_5678),
+    ];
+    for (input, expected) in cases {
+        assert_bits(tanh(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn hypot_matches_openjdk_strict_math_bit_for_bit() {
     // These HYPOT vectors were generated with OpenJDK 8 StrictMath.hypot.
     let cases = [

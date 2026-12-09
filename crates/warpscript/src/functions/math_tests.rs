@@ -105,6 +105,8 @@ fn unary_double_functions() {
     assert_top("0.5 ASIN", 0.5235987755982989);
     assert_top("1 TAN", 1.5574077246549023);
     assert_top("1 TANH", 0.7615941559557649);
+    assert_top("0.25 TANH", f64::from_bits(0x3fcf_597e_a69a_1c86));
+    assert_top("-0.0 TANH", -0.0);
     assert_top("1 ATAN", 0.7853981633974483);
     assert_top("0 ATAN", 0.0);
     assert_top("-0.0 ATAN", -0.0);

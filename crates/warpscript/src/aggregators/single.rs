@@ -181,7 +181,7 @@ impl Single {
             (Kind::Abs | Kind::Ceil | Kind::Floor | Kind::Round, _) => {
                 return Err(self.not_numeric());
             }
-            (Kind::Tanh, value) => Value::Double(self.number(value)?.tanh()),
+            (Kind::Tanh, value) => Value::Double(jmath::tanh(self.number(value)?)),
             (Kind::Sigmoid, value) => Value::Double(1.0 / (1.0 + (-self.number(value)?).exp())),
             (Kind::Finite, Value::Double(d)) if !d.is_finite() => Value::Null,
             (Kind::Finite | Kind::GeoClear, value) => value.clone(),

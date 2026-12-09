@@ -142,7 +142,7 @@ fn arithmetic_mappers() {
     assert_eq!(mapped(Kind::Tanh, Value::Long(0)), Value::Double(0.0));
     assert_eq!(
         mapped(Kind::Tanh, Value::Double(1.0)),
-        Value::Double(1.0f64.tanh())
+        Value::Double(f64::from_bits(0x3fe8_5efa_b514_f394))
     );
     assert_eq!(mapped(Kind::Sigmoid, Value::Long(0)), Value::Double(0.5));
     assert_eq!(

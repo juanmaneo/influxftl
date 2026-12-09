@@ -176,9 +176,9 @@ license:
 fdlibm — Sun Microsystems permissive notice
 ========================================================================
 
-`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `HYPOT` and `IEEEREMAINDER` in
+`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `HYPOT`, `IEEEREMAINDER` and `TANH` in
 crates/warpscript/src/jmath.rs follow the algorithms of e_asin.c, e_acos.c, s_atan.c,
-e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c and e_remainder.c from fdlibm
+e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c, e_remainder.c and s_tanh.c from fdlibm
 (https://www.netlib.org/fdlibm/):
 
    Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.

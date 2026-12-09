@@ -254,7 +254,7 @@ impl Aggregator for DotProduct {
         }
         let value = match self.activation {
             Activation::Identity => dot,
-            Activation::Tanh => dot.tanh(),
+            Activation::Tanh => jmath::tanh(dot),
             Activation::Sigmoid => 1.0 / (1.0 + (-dot).exp()),
             Activation::Positive => jmath::max(0.0, dot),
         };

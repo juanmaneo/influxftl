@@ -1,8 +1,8 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot` and `ieee_remainder` follow the algorithms of
-// fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c and
-// e_remainder.c:
+// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot`, `ieee_remainder` and `tanh` follow the
+// algorithms of fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c,
+// e_hypot.c, e_remainder.c and s_tanh.c:
 //   Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -754,6 +754,47 @@ fn fdlibm_expm1(x: f64) -> f64 {
         y,
         ((y.to_bits() >> 32) as u32).wrapping_add((k as u32) << 20) as i32,
     )
+}
+
+/// `StrictMath.tanh` (fdlibm `tanh`), using the local fdlibm `expm1` helper.
+pub fn tanh(x: f64) -> f64 {
+    const ONE: f64 = 1.0;
+    const TINY: f64 = 1.0e-300;
+
+    let bits = x.to_bits();
+    let signed_high_word = (bits >> 32) as i32;
+    let absolute_high_word = (signed_high_word as u32) & 0x7fff_ffff;
+
+    if absolute_high_word >= 0x7ff0_0000 {
+        return if signed_high_word >= 0 {
+            ONE / x + ONE
+        } else {
+            ONE / x - ONE
+        };
+    }
+
+    let result = if absolute_high_word < 0x4036_0000 {
+        if absolute_high_word < 0x3c80_0000 {
+            return x * (ONE + x);
+        }
+
+        let absolute = x.abs();
+        if absolute_high_word >= 0x3ff0_0000 {
+            let exponential_minus_one = fdlibm_expm1(2.0 * absolute);
+            ONE - 2.0 / (exponential_minus_one + 2.0)
+        } else {
+            let exponential_minus_one = fdlibm_expm1(-2.0 * absolute);
+            -exponential_minus_one / (exponential_minus_one + 2.0)
+        }
+    } else {
+        ONE - TINY
+    };
+
+    if signed_high_word >= 0 {
+        result
+    } else {
+        -result
+    }
 }
 
 /// `StrictMath.cosh` (fdlibm `__ieee754_cosh`).
