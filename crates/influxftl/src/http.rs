@@ -103,6 +103,18 @@ impl Rejection {
     }
 }
 
+/// The line and headers of a request, before its body is read.
+struct RequestHead {
+    method: String,
+    path: String,
+    content_length: usize,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    headers: Vec<(String, String)>,
+    capabilities: Option<String>,
+    expose_headers: Option<String>,
+}
+
 /// A request read.
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
@@ -138,8 +150,8 @@ fn read_line(reader: &mut dyn BufRead, budget: &mut usize) -> Result<String, Rea
     Ok(line.trim_end().to_owned())
 }
 
-/// Read a request: the request line, the headers and the body of its `Content-Length`.
-fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
+/// Read the request line and headers without consuming the request body.
+fn read_request_head(reader: &mut dyn BufRead) -> Result<RequestHead, ReadFailure> {
     let mut budget = MAX_HEAD;
     let line = read_line(reader, &mut budget)?;
     let mut parts = line.split(' ');
@@ -151,7 +163,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
     if !version.starts_with("HTTP/") {
         return Err(Rejection::Malformed.into());
     }
-    let mut length = 0;
+    let mut content_length = 0;
     let mut content_type = None;
     let mut content_encoding = None;
     let mut capabilities = None;
@@ -168,7 +180,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         let value = value.trim();
         headers.push((name.to_owned(), value.to_owned()));
         if name.eq_ignore_ascii_case("content-length") {
-            length = value
+            content_length = value
                 .parse::<usize>()
                 .map_err(|_| Rejection::BadContentLength(value.to_owned()))?;
         } else if name.eq_ignore_ascii_case("content-type") {
@@ -185,15 +197,30 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             return Err(Rejection::Chunked.into());
         }
     }
-    if length > MAX_BODY {
+    if content_length > MAX_BODY {
         return Err(Rejection::BodyTooLarge.into());
     }
-    let mut request_body = vec![0; length];
+    Ok(RequestHead {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        content_length,
+        content_type,
+        content_encoding,
+        headers,
+        capabilities,
+        expose_headers,
+    })
+}
+
+/// Read and decode the body after the request head has been accepted.
+fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Request, ReadFailure> {
+    let mut request_body = vec![0; head.content_length];
     reader.read_exact(&mut request_body)?;
-    let gzip_content_type = content_type
+    let gzip_content_type = head
+        .content_type
         .as_deref()
         .is_some_and(|value| value.eq_ignore_ascii_case("application/gzip"));
-    let gzip_content_encoding = match content_encoding.as_deref() {
+    let gzip_content_encoding = match head.content_encoding.as_deref() {
         Some(encoding) if encoding.eq_ignore_ascii_case("gzip") => true,
         Some(encoding) if !encoding.eq_ignore_ascii_case("identity") => {
             return Err(Rejection::UnsupportedContentEncoding(encoding.to_owned()).into());
@@ -214,13 +241,29 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         request_body
     };
     Ok(Request {
-        method: method.to_owned(),
-        path: path.to_owned(),
+        method: head.method,
+        path: head.path,
         body,
-        headers,
-        capabilities,
-        expose_headers,
+        headers: head.headers,
+        capabilities: head.capabilities,
+        expose_headers: head.expose_headers,
     })
+}
+
+/// Authenticate execution requests from their head before reading or decoding the body.
+fn read_request(
+    reader: &mut dyn BufRead,
+    host_config: &HostConfig,
+) -> Result<Request, ReadFailure> {
+    let head = read_request_head(reader)?;
+    let target_path = path_without_query(&head.path);
+    if let Some(expected_token) = host_config.http_bearer_token()
+        && is_exec_target(target_path)
+        && !has_valid_bearer_credential(&head.headers, expected_token)
+    {
+        return Err(Rejection::Unauthorized.into());
+    }
+    read_request_body(reader, head)
 }
 
 /// An answer: the status, the headers and the body.
@@ -515,19 +558,26 @@ fn exec(
     Ok(response)
 }
 
+/// The request path without its query string.
+fn path_without_query(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(target, _)| target)
+}
+
+/// Whether the target is the execution endpoint or a path-parameter form of it.
+fn is_exec_target(target_path: &str) -> bool {
+    target_path == EXEC_PATH || target_path.starts_with("/api/v0/exec/")
+}
+
 /// The answer to a request.
 fn route(
     request: &Request,
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> Result<Response, Rejection> {
-    let target_path = request
-        .path
-        .split_once('?')
-        .map_or(request.path.as_str(), |(path, _)| path);
-    if target_path == EXEC_PATH || target_path.starts_with("/api/v0/exec/") {
+    let target_path = path_without_query(&request.path);
+    if is_exec_target(target_path) {
         if let Some(expected_token) = host_config.http_bearer_token()
-            && !has_valid_bearer_credential(request, expected_token)
+            && !has_valid_bearer_credential(&request.headers, expected_token)
         {
             return Err(Rejection::Unauthorized);
         }
@@ -583,7 +633,7 @@ fn handle_configured(
 ) -> io::Result<()> {
     let request = {
         let mut reader = BufReader::new(&mut *connection);
-        read_request(&mut reader)
+        read_request(&mut reader, host_config)
     };
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
@@ -595,9 +645,8 @@ fn handle_configured(
 }
 
 /// Whether exactly one well-formed bearer credential matches the configured secret.
-fn has_valid_bearer_credential(request: &Request, expected_token: &str) -> bool {
-    let mut authorization_headers = request
-        .headers
+fn has_valid_bearer_credential(headers: &[(String, String)], expected_token: &str) -> bool {
+    let mut authorization_headers = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
     let Some((_, authorization)) = authorization_headers.next() else {

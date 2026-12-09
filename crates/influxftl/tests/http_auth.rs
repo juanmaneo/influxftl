@@ -92,6 +92,23 @@ fn invalid_or_duplicate_credentials_receive_a_bearer_challenge() -> Result<(), B
 }
 
 #[test]
+fn invalid_credentials_are_rejected_before_the_body_is_read() -> Result<(), Box<dyn Error>> {
+    let response = exchange(
+        config_with_token(ENDPOINT_TOKEN)?,
+        b"POST /api/v0/exec HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nContent-Length: 1024\r\n\r\n",
+    )?;
+    assert!(
+        response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "invalid credentials should be rejected without a request body: {response}"
+    );
+    assert!(
+        response.contains("WWW-Authenticate: Bearer\r\n"),
+        "an early authentication rejection should include a bearer challenge: {response}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_valid_bearer_credential_authorizes_a_non_loopback_listener() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("0.0.0.0:0")?;
     let port = listener.local_addr()?.port();
