@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 
 use super::error::Error;
+use super::functions::runtime::ATTRIBUTE_LINENO;
 use super::macros::Macro;
 use super::stack::{DEFAULT_REGISTERS, Limits, SecureCodec, SecureScript, Stack, script_lines};
 use super::tests::{assert_fails, assert_stack, assert_top, exec, fail, fail_msg, top};
@@ -511,6 +512,34 @@ fn line_numbers_are_tracked_while_executing() {
             .to_string(),
         "Unbalanced <% construct."
     );
+}
+
+#[test]
+fn line_tracking_adds_sections_only_when_enabled_for_the_execution() {
+    let mut ordinary = Stack::new();
+    ordinary
+        .exec("LINEON\n1\n2")
+        .expect("ordinary execution should succeed");
+    assert_eq!(ordinary.section_name(), "[TOP]");
+
+    let mut tracked = Stack::new();
+    tracked.set_attribute(ATTRIBUTE_LINENO, Some(Value::Boolean(true)));
+    tracked
+        .exec_checked_with_line_tracking("1\n2")
+        .expect("tracked execution should succeed");
+    assert_eq!(tracked.section_name(), "[Line #2]");
+    assert_eq!(tracked.ops(), 6);
+}
+
+#[test]
+fn line_tracking_honors_lineon_lineoff_and_skips_multiline_contents() {
+    let mut stack = Stack::new();
+    stack
+        .exec_checked_with_line_tracking("LINEON\n<'\nfirst\nsecond\n'>\nLINEOFF\n1")
+        .expect("tracked execution should succeed");
+    assert_eq!(stack.section_name(), "[Line #6]");
+    assert_eq!(stack.depth(), 2);
+    assert_eq!(stack.elements()[0], Value::from("first\nsecond"));
 }
 
 #[test]

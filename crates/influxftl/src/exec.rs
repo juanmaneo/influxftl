@@ -57,6 +57,14 @@ pub(crate) enum ExportBehavior {
     Append,
 }
 
+/// Request-specific behavior for running a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutionOptions {
+    pub(crate) export_behavior: ExportBehavior,
+    pub(crate) line_tracking: bool,
+    pub(crate) line_numbers_header: bool,
+}
+
 impl ScriptError {
     fn report(&self) -> String {
         match self.line {
@@ -129,7 +137,11 @@ pub fn execute_with_config_and_capability_tokens(
         capability_tokens,
         IndexMap::new(),
         &[],
-        ExportBehavior::Omit,
+        ExecutionOptions {
+            export_behavior: ExportBehavior::Omit,
+            line_tracking: false,
+            line_numbers_header: false,
+        },
     )
 }
 
@@ -145,7 +157,7 @@ pub(crate) fn execute_with_request_context(
     capability_tokens: &[&str],
     initial_symbols: IndexMap<String, Value>,
     path_parameters: &[PathParameter],
-    export_behavior: ExportBehavior,
+    options: ExecutionOptions,
 ) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
     host_config.install(&mut stack);
@@ -180,12 +192,21 @@ pub(crate) fn execute_with_request_context(
             return Err(ScriptError::of(&err, &stack));
         }
     }
-    stack
-        .exec_checked(script)
-        .map_err(|err| ScriptError::of(&err, &stack))?;
+    if options.line_numbers_header {
+        stack.set_attribute(
+            warpscript::functions::runtime::ATTRIBUTE_LINENO,
+            Some(Value::Boolean(true)),
+        );
+    }
+    let execution = if options.line_tracking {
+        stack.exec_checked_with_line_tracking(script)
+    } else {
+        stack.exec_checked(script)
+    };
+    execution.map_err(|err| ScriptError::of(&err, &stack))?;
     // The stack, top first.
     let mut levels: Vec<Value> = stack.elements().iter().rev().cloned().collect();
-    if export_behavior == ExportBehavior::Append
+    if options.export_behavior == ExportBehavior::Append
         && let Some(exported_symbols) = exported_symbols(&stack)
     {
         levels.insert(0, exported_symbols);

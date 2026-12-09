@@ -21,7 +21,7 @@ use warpscript::Value;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
-use crate::exec::{self, ExportBehavior, PathParameter, ScriptError};
+use crate::exec::{self, ExecutionOptions, ExportBehavior, PathParameter, ScriptError};
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
@@ -406,6 +406,7 @@ fn exec(
     capabilities: Option<&str>,
     initial_symbols: IndexMap<String, Value>,
     path_parameters: &[PathParameter],
+    line_numbers_header: bool,
 ) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
     let capability_tokens: Vec<&str> = capabilities
@@ -425,7 +426,11 @@ fn exec(
         &capability_tokens,
         initial_symbols,
         path_parameters,
-        ExportBehavior::Append,
+        ExecutionOptions {
+            export_behavior: ExportBehavior::Append,
+            line_tracking: true,
+            line_numbers_header,
+        },
     ) {
         Ok(execution) => {
             let script_headers = execution.response_headers;
@@ -519,6 +524,10 @@ fn route(
         if let Some(symbol) = request.expose_headers.as_deref() {
             initial_symbols.insert(symbol.to_owned(), exposed_headers(&request.headers));
         }
+        let line_numbers_header = request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-warp10-lines"));
         return exec(
             &request.body,
             datastore,
@@ -526,6 +535,7 @@ fn route(
             request.capabilities.as_deref(),
             initial_symbols,
             &path_parameters,
+            line_numbers_header,
         );
     }
     match (request.method.as_str(), target_path) {

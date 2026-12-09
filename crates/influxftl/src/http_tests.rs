@@ -154,6 +154,27 @@ fn a_script_is_run_and_the_stack_answered() {
 }
 
 #[test]
+fn warp10_lines_header_adds_section_context_to_body_lines() {
+    let body = "1\nDROP DROP";
+    let request = format!(
+        "POST /api/v0/exec HTTP/1.1\r\nHost: x\r\nX-Warp10-Lines: false\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let text = answer(request.as_bytes());
+    assert!(
+        text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("X-Warp10-Error-Line: 2\r\n"), "{text}");
+    assert!(
+        text.contains(
+            "X-Warp10-Error-Message: Exception at 'DROP =>DROP<=' in section [Line #2] (Empty stack.)\r\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn script_headers_are_returned_and_exposed_to_cross_origin_clients() {
     let text = answer(&post(
         "/api/v0/exec",

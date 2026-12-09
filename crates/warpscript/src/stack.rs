@@ -840,14 +840,43 @@ impl Stack {
         }
     }
 
+    /// Execute a whole script, adding Warp 10 line sections when `ATTRIBUTE_LINENO` is enabled.
+    pub fn exec_with_line_tracking(&mut self, script: &str) -> Result<()> {
+        match self.exec_multi_with_line_tracking(script) {
+            Err(Error::Stop(_) | Error::Return) => Ok(()),
+            other => other,
+        }
+    }
+
     /// Execute a whole script, line by line, propagating `STOP` / `RETURN` signals (used by
     /// `EVAL`, where the caller decides what a stop means).
     pub fn exec_multi(&mut self, script: &str) -> Result<()> {
+        self.exec_multi_inner(script, false)
+    }
+
+    /// Execute a whole script with Warp 10 line sections enabled, propagating `STOP` / `RETURN`.
+    pub fn exec_multi_with_line_tracking(&mut self, script: &str) -> Result<()> {
+        self.exec_multi_inner(script, true)
+    }
+
+    fn exec_multi_inner(&mut self, script: &str, line_tracking: bool) -> Result<()> {
         let saved = self.line_number;
         let mut result = Ok(());
         for (idx, line) in script_lines(script).enumerate() {
             self.line_number = Some(idx + 1);
-            match self.exec_line(line) {
+            let line_result = if line_tracking
+                && matches!(
+                    self.attribute(crate::functions::runtime::ATTRIBUTE_LINENO),
+                    Some(Value::Boolean(true))
+                )
+                && !self.in_multiline
+            {
+                self.exec_line(&format!("'[Line #{}]' SECTION", idx + 1))
+                    .and_then(|()| self.exec_line(line))
+            } else {
+                self.exec_line(line)
+            };
+            match line_result {
                 Ok(()) => {}
                 Err(err @ (Error::Stop(_) | Error::Return)) => {
                     result = Err(err);
@@ -869,6 +898,12 @@ impl Stack {
     /// Execute a whole script and fail when a construct (`<%`, `/*`, `<'`, `<S`) is left open.
     pub fn exec_checked(&mut self, script: &str) -> Result<()> {
         self.exec(script)?;
+        self.check_balanced()
+    }
+
+    /// Execute a whole script with line sections and fail when a construct is left open.
+    pub fn exec_checked_with_line_tracking(&mut self, script: &str) -> Result<()> {
+        self.exec_with_line_tracking(script)?;
         self.check_balanced()
     }
 
