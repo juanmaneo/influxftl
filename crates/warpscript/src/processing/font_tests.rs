@@ -83,8 +83,9 @@ fn the_widest_line_of_a_text_gives_its_width() {
 }
 
 #[test]
-fn controls_and_combining_marks_take_no_room() {
-    assert_eq!(advance(Family::Sans, '\u{1}', 12.0), 0.0);
+fn u0001_uses_the_warp_advance_but_other_controls_and_marks_take_no_room() {
+    assert_eq!(advance(Family::Sans, '\u{1}', 12.0), 7.0);
+    assert_eq!(advance(Family::Sans, '\u{2}', 12.0), 0.0);
     assert_eq!(advance(Family::Sans, '\u{301}', 12.0), 0.0);
     assert_eq!(advance(Family::Sans, '\u{36f}', 12.0), 0.0);
 }
