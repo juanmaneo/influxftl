@@ -266,6 +266,10 @@ fn exec(
     response
         .headers
         .push(("X-Warp10-Timeunit", "1000000".to_owned()));
+    response.headers.push((
+        "Access-Control-Expose-Headers",
+        "X-Warp10-Elapsed, X-Warp10-Ops, X-Warp10-Fetched, X-Warp10-Timeunit".to_owned(),
+    ));
     Ok(response)
 }
 

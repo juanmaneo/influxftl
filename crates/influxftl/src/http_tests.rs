@@ -104,6 +104,12 @@ fn a_script_is_run_and_the_stack_answered() {
     );
     assert!(text.contains("X-Warp10-Timeunit: 1000000\r\n"), "{text}");
     assert!(
+        text.contains(
+            "Access-Control-Expose-Headers: X-Warp10-Elapsed, X-Warp10-Ops, X-Warp10-Fetched, X-Warp10-Timeunit\r\n"
+        ),
+        "{text}"
+    );
+    assert!(
         text.contains("Content-Length: 3\r\nConnection: close\r\n"),
         "{text}"
     );
