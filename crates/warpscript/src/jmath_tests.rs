@@ -18,6 +18,44 @@ fn assert_bits(actual: f64, expected: f64) {
 }
 
 #[test]
+fn cbrt_matches_openjdk_math_and_strict_math_bit_for_bit() {
+    // These CBRT vectors were generated with OpenJDK 8 Math.cbrt and StrictMath.cbrt.
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x2990_0000_0000_0000),
+        (0x0000_0000_0000_0002, 0x2994_28a2_f98d_728b),
+        (0x000f_ffff_ffff_ffff, 0x2aa4_28a2_f98d_728b),
+        (0x0010_0000_0000_0000, 0x2aa4_28a2_f98d_728b),
+        (0x3fe0_0000_0000_0000, 0x3fe9_65fe_a53d_6e3d),
+        (0xbfe0_0000_0000_0000, 0xbfe9_65fe_a53d_6e3d),
+        (0x3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0xbff0_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x4000_0000_0000_0000, 0x3ff4_28a2_f98d_728b),
+        (0xc000_0000_0000_0000, 0xbff4_28a2_f98d_728b),
+        (0x4008_0000_0000_0000, 0x3ff7_1374_4912_3ef6),
+        (0xc008_0000_0000_0000, 0xbff7_1374_4912_3ef6),
+        (0x4020_0000_0000_0000, 0x4000_0000_0000_0000),
+        (0xc020_0000_0000_0000, 0xc000_0000_0000_0000),
+        (0x3fd5_5555_5555_5555, 0x3fe6_3003_fbb4_c375),
+        (0xbfd5_5555_5555_5555, 0xbfe6_3003_fbb4_c375),
+        (0x3ff0_0000_0000_0001, 0x3ff0_0000_0000_0000),
+        (0xbff0_0000_0000_0001, 0xbff0_0000_0000_0000),
+        (0x4340_0000_0000_0000, 0x4109_65fe_a53d_6e3d),
+        (0xc340_0000_0000_0000, 0xc109_65fe_a53d_6e3d),
+        (0x7fef_ffff_ffff_ffff, 0x5544_28a2_f98d_728b),
+        (0xffef_ffff_ffff_ffff, 0xd544_28a2_f98d_728b),
+        (0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xfff0_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_5678, 0xfff8_0000_0000_5678),
+    ];
+    for (input, expected) in cases {
+        assert_bits(cbrt(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn round_matches_java() {
     assert_eq!(round(0.5), 1);
     assert_eq!(round(-0.5), 0);

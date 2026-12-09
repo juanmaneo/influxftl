@@ -1,8 +1,9 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot`, `ieee_remainder`, `sinh` and `tanh` follow
-// the algorithms of fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c,
-// s_expm1.c, e_hypot.c, e_remainder.c, e_sinh.c and s_tanh.c:
+// `asin`, `acos`, `atan`, `atan2`, `cbrt`, `cosh`, `expm1`, `hypot`, `ieee_remainder`,
+// `log1p`, `sinh` and `tanh` follow the algorithms of fdlibm's e_asin.c, e_acos.c, s_atan.c,
+// e_atan2.c, s_cbrt.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c, e_remainder.c, s_log1p.c,
+// e_sinh.c and s_tanh.c:
 //   Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -206,6 +207,58 @@ pub fn scalb(d: f64, scale_factor: i32) -> f64 {
         }
     }
     d * power_of_two(n)
+}
+
+/// `StrictMath.cbrt` (fdlibm `cbrt`), with the same raw-bit results as OpenJDK 8 `Math` and
+/// `StrictMath`. Signed zero and quiet NaN payloads are preserved.
+#[allow(clippy::many_single_char_names)]
+pub fn cbrt(input: f64) -> f64 {
+    const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
+    const LOW_WORD_MASK: u64 = 0x0000_0000_ffff_ffff;
+    const B1: u32 = 715_094_163;
+    const B2: u32 = 696_219_795;
+    const C: f64 = f64::from_bits(0x3fe1_5f15_f15f_15f1);
+    const D: f64 = f64::from_bits(0xbfe6_91de_2532_c834);
+    const E: f64 = f64::from_bits(0x3ff6_a0ea_0ea0_ea0f);
+    const F: f64 = f64::from_bits(0x3ff9_b6db_6db6_db6e);
+    const G: f64 = f64::from_bits(0x3fd6_db6d_b6db_6db7);
+
+    let bits = input.to_bits();
+    let sign = bits & SIGN_MASK;
+    let absolute_bits = bits & !SIGN_MASK;
+    let high_word = (absolute_bits >> 32) as u32;
+
+    if high_word >= 0x7ff0_0000 {
+        return input + input;
+    }
+    if absolute_bits == 0 {
+        return input;
+    }
+
+    let x = f64::from_bits(absolute_bits);
+    let mut t = if high_word < 0x0010_0000 {
+        let scaled = f64::from_bits(0x4350_0000_0000_0000) * x;
+        let scaled_bits = scaled.to_bits();
+        let seed_high_word = (scaled_bits >> 32) as u32 / 3 + B2;
+        f64::from_bits((u64::from(seed_high_word) << 32) | (scaled_bits & LOW_WORD_MASK))
+    } else {
+        let seed_high_word = high_word / 3 + B1;
+        f64::from_bits(u64::from(seed_high_word) << 32)
+    };
+
+    let r = t * t / x;
+    let s = C + r * t;
+    t *= G + F / (s + E + D / s);
+
+    let chopped_high_word = ((t.to_bits() >> 32) as u32) + 1;
+    t = f64::from_bits(u64::from(chopped_high_word) << 32);
+    let s = t * t;
+    let r = x / s;
+    let w = t + t;
+    let r = (r - t) / (w + r);
+    t += t * r;
+
+    f64::from_bits(t.to_bits() | sign)
 }
 
 /// `StrictMath.asin` (fdlibm `__ieee754_asin`), with the same raw-bit results as OpenJDK 27.

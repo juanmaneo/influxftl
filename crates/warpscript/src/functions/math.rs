@@ -198,7 +198,7 @@ unary_functions! {
     nextup => "NEXTUP", Unary::Double(f64::next_up);
     nextdown => "NEXTDOWN", Unary::Double(f64::next_down);
     sqrt => "SQRT", Unary::Double(f64::sqrt);
-    cbrt => "CBRT", Unary::Double(f64::cbrt);
+    cbrt => "CBRT", Unary::Double(jmath::cbrt);
     exp => "EXP", Unary::Double(f64::exp);
     expm1 => "EXPM1", Unary::Double(jmath::expm1);
     log => "LOG", Unary::Double(f64::ln);

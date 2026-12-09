@@ -176,10 +176,10 @@ license:
 fdlibm — Sun Microsystems permissive notice
 ========================================================================
 
-`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COSH`, `EXPM1`, `HYPOT`, `IEEEREMAINDER`, `LOG1P`, `SINH` and
-`TANH` in crates/warpscript/src/jmath.rs follow the algorithms of e_asin.c, e_acos.c, s_atan.c,
-e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c, e_remainder.c, s_log1p.c, e_sinh.c and
-s_tanh.c from fdlibm
+`ASIN`, `ACOS`, `ATAN`, `ATAN2`, `CBRT`, `COSH`, `EXPM1`, `HYPOT`, `IEEEREMAINDER`, `LOG1P`,
+`SINH` and `TANH` in crates/warpscript/src/jmath.rs follow the algorithms of e_asin.c, e_acos.c,
+s_atan.c, e_atan2.c, s_cbrt.c, e_cosh.c, e_exp.c, s_expm1.c, e_hypot.c, e_remainder.c,
+s_log1p.c, e_sinh.c and s_tanh.c from fdlibm
 (https://www.netlib.org/fdlibm/):
 
    Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.
