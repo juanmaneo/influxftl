@@ -201,6 +201,53 @@ fn asin_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn atan_matches_openjdk_strict_math_bit_for_bit() {
+    let cases = [
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x0000_0000_0000_0001, 0x0000_0000_0000_0001),
+        (0x3e1f_ffff_ffff_ffff, 0x3e1f_ffff_ffff_ffff),
+        (0x3e20_0000_0000_0000, 0x3e20_0000_0000_0000),
+        (0x3e20_0000_0000_0001, 0x3e20_0000_0000_0001),
+        (0xbe20_0000_0000_0000, 0xbe20_0000_0000_0000),
+        (0x3fdb_ffff_ffff_ffff, 0x3fda_64ee_c3cc_23fc),
+        (0x3fdc_0000_0000_0000, 0x3fda_64ee_c3cc_23fd),
+        (0x3fdc_0000_0000_0001, 0x3fda_64ee_c3cc_23fe),
+        (0xbfdc_0000_0000_0000, 0xbfda_64ee_c3cc_23fd),
+        (0x3fe5_ffff_ffff_ffff, 0x3fe3_45f0_1cce_37ba),
+        (0x3fe6_0000_0000_0000, 0x3fe3_45f0_1cce_37bb),
+        (0x3fe6_0000_0000_0001, 0x3fe3_45f0_1cce_37bc),
+        (0x3ff2_ffff_ffff_ffff, 0x3feb_de70_ed43_9fe6),
+        (0x3ff3_0000_0000_0000, 0x3feb_de70_ed43_9fe7),
+        (0x3ff3_0000_0000_0001, 0x3feb_de70_ed43_9fe8),
+        (0x4003_7fff_ffff_ffff, 0x3ff2_e757_2883_3a54),
+        (0x4003_8000_0000_0000, 0x3ff2_e757_2883_3a54),
+        (0x4003_8000_0000_0001, 0x3ff2_e757_2883_3a54),
+        (0x3fe0_0000_0000_0000, 0x3fdd_ac67_0561_bb4f),
+        (0xbfe0_0000_0000_0000, 0xbfdd_ac67_0561_bb4f),
+        (0x3ff0_0000_0000_0000, 0x3fe9_21fb_5444_2d18),
+        (0xbff0_0000_0000_0000, 0xbfe9_21fb_5444_2d18),
+        (0x3ff8_0000_0000_0000, 0x3fef_730b_d281_f69b),
+        (0xbff8_0000_0000_0000, 0xbfef_730b_d281_f69b),
+        (0x4008_0000_0000_0000, 0x3ff3_fc17_6b7a_8560),
+        (0xc008_0000_0000_0000, 0xbff3_fc17_6b7a_8560),
+        (0x440f_ffff_ffff_ffff, 0x3ff9_21fb_5444_2d18),
+        (0x4410_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x4410_0000_0000_0001, 0x3ff9_21fb_5444_2d18),
+        (0xc410_0000_0000_0000, 0xbff9_21fb_5444_2d18),
+        (0x7fef_ffff_ffff_ffff, 0x3ff9_21fb_5444_2d18),
+        (0xffef_ffff_ffff_ffff, 0xbff9_21fb_5444_2d18),
+        (0x7ff0_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0xfff0_0000_0000_0000, 0xbff9_21fb_5444_2d18),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_1234, 0xfff8_0000_0000_1234),
+    ];
+    for (input, expected) in cases {
+        assert_bits(atan(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn acos_matches_openjdk_strict_math_bit_for_bit() {
     let cases = [
         (0x0000_0000_0000_0000, 0x3ff9_21fb_5444_2d18),

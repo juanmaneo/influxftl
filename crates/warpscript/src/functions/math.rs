@@ -188,7 +188,7 @@ unary_functions! {
     asin => "ASIN", Unary::Double(jmath::asin);
     tan => "TAN", Unary::Double(f64::tan);
     tanh => "TANH", Unary::Double(f64::tanh);
-    atan => "ATAN", Unary::Double(f64::atan);
+    atan => "ATAN", Unary::Double(jmath::atan);
     signum => "SIGNUM", Unary::Double(jmath::signum);
     floor => "FLOOR", Unary::Double(f64::floor);
     ceil => "CEIL", Unary::Double(f64::ceil);

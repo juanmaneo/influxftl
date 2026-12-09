@@ -1,7 +1,7 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos` and `ieee_remainder` follow the algorithms of fdlibm's e_asin.c, e_acos.c and
-// e_remainder.c:
+// `asin`, `acos`, `atan` and `ieee_remainder` follow the algorithms of fdlibm's e_asin.c,
+// e_acos.c, s_atan.c and e_remainder.c:
 //   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -373,6 +373,101 @@ pub fn acos(input: f64) -> f64 {
         let ratio = numerator / denominator;
         let square_root_correction = ratio * square_root + correction;
         2.0 * (truncated_square_root + square_root_correction)
+    }
+}
+
+/// `StrictMath.atan` (fdlibm `atan`), with the same raw-bit results as OpenJDK 27.
+/// NaNs and signed zero are returned unchanged.
+pub fn atan(input: f64) -> f64 {
+    const ONE: f64 = f64::from_bits(0x3ff0_0000_0000_0000);
+    const ATAN_HI: [f64; 4] = [
+        f64::from_bits(0x3fdd_ac67_0561_bb4f),
+        f64::from_bits(0x3fe9_21fb_5444_2d18),
+        f64::from_bits(0x3fef_730b_d281_f69b),
+        f64::from_bits(0x3ff9_21fb_5444_2d18),
+    ];
+    const ATAN_LO: [f64; 4] = [
+        f64::from_bits(0x3c7a_2b7f_222f_65e2),
+        f64::from_bits(0x3c81_a626_3314_5c07),
+        f64::from_bits(0x3c70_0788_7af0_cbbd),
+        f64::from_bits(0x3c91_a626_3314_5c07),
+    ];
+    const AT: [f64; 11] = [
+        f64::from_bits(0x3fd5_5555_5555_550d),
+        f64::from_bits(0xbfc9_9999_9998_ebc4),
+        f64::from_bits(0x3fc2_4924_9200_83ff),
+        f64::from_bits(0xbfbc_71c6_fe23_1671),
+        f64::from_bits(0x3fb7_45cd_c54c_206e),
+        f64::from_bits(0xbfb3_b0f2_af74_9a6d),
+        f64::from_bits(0x3fb1_0d66_a0d0_3d51),
+        f64::from_bits(0xbfad_de2d_52de_fd9a),
+        f64::from_bits(0x3fa9_7b4b_2476_0deb),
+        f64::from_bits(0xbfa2_b444_2c6a_6c2f),
+        f64::from_bits(0x3f90_ad3a_e322_da11),
+    ];
+
+    if input.is_nan() {
+        return input;
+    }
+
+    let bits = input.to_bits();
+    let magnitude = bits & 0x7fff_ffff_ffff_ffff;
+    if magnitude >= 0x4410_0000_0000_0000 {
+        let half_pi = ATAN_HI[3] + ATAN_LO[3];
+        return if input.is_sign_negative() {
+            -half_pi
+        } else {
+            half_pi
+        };
+    }
+
+    let (x, reconstruction) = if magnitude < 0x3fdc_0000_0000_0000 {
+        if magnitude < 0x3e20_0000_0000_0000 {
+            return input;
+        }
+        (input, None)
+    } else {
+        let positive = input.abs();
+        let (reduced, index) = if magnitude < 0x3ff3_0000_0000_0000 {
+            if magnitude < 0x3fe6_0000_0000_0000 {
+                ((2.0 * positive - ONE) / (2.0 + positive), 0)
+            } else {
+                ((positive - ONE) / (positive + ONE), 1)
+            }
+        } else if magnitude < 0x4003_8000_0000_0000 {
+            ((positive - 1.5) / (ONE + 1.5 * positive), 2)
+        } else {
+            (-1.0 / positive, 3)
+        };
+        (reduced, Some((ATAN_HI[index], ATAN_LO[index])))
+    };
+
+    let square = x * x;
+    let fourth_power = square * square;
+    let odd = square
+        * (AT[0]
+            + fourth_power
+                * (AT[2]
+                    + fourth_power
+                        * (AT[4]
+                            + fourth_power
+                                * (AT[6] + fourth_power * (AT[8] + fourth_power * AT[10])))));
+    let even = fourth_power
+        * (AT[1]
+            + fourth_power
+                * (AT[3] + fourth_power * (AT[5] + fourth_power * (AT[7] + fourth_power * AT[9]))));
+    let polynomial = odd + even;
+
+    match reconstruction {
+        None => x - x * polynomial,
+        Some((atan_hi, atan_lo)) => {
+            let result = atan_hi - ((x * polynomial - atan_lo) - x);
+            if input.is_sign_negative() {
+                -result
+            } else {
+                result
+            }
+        }
     }
 }
 
