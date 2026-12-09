@@ -1,8 +1,8 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot`, `ieee_remainder` and `tanh` follow the
-// algorithms of fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c, s_expm1.c,
-// e_hypot.c, e_remainder.c and s_tanh.c:
+// `asin`, `acos`, `atan`, `atan2`, `cosh`, `hypot`, `ieee_remainder`, `sinh` and `tanh` follow
+// the algorithms of fdlibm's e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_cosh.c, e_exp.c,
+// s_expm1.c, e_hypot.c, e_remainder.c, e_sinh.c and s_tanh.c:
 //   Copyright (C) 1993 and 2004 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -555,7 +555,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     }
 }
 
-/// fdlibm `__ieee754_exp`, used by `COSH` to match `StrictMath` across hosts.
+/// fdlibm `__ieee754_exp`, used by `COSH` and `SINH` to match `StrictMath` across hosts.
 fn fdlibm_exp(mut x: f64) -> f64 {
     const ONE: f64 = 1.0;
     const HUGE: f64 = 1.0e300;
@@ -635,7 +635,7 @@ fn fdlibm_exp(mut x: f64) -> f64 {
     if k < -1021 { y * TWO_M1000 } else { y }
 }
 
-/// fdlibm `expm1`, used by `COSH` to avoid loss of precision near zero.
+/// fdlibm `expm1`, used by `COSH`, `SINH` and `TANH` to avoid loss of precision near zero.
 // Keep fdlibm's compact symbols to make arithmetic review against `s_expm1.c` direct.
 #[allow(clippy::many_single_char_names)]
 fn fdlibm_expm1(x: f64) -> f64 {
@@ -795,6 +795,51 @@ pub fn tanh(x: f64) -> f64 {
     } else {
         -result
     }
+}
+
+/// `StrictMath.sinh` (fdlibm `__ieee754_sinh`), preserving signed zero and OpenJDK raw-bit results.
+pub fn sinh(x: f64) -> f64 {
+    const ONE: f64 = 1.0;
+    const SHUGE: f64 = 1.0e307;
+
+    let bits = x.to_bits();
+    let signed_high_word = (bits >> 32) as i32;
+    let absolute_high_word = (signed_high_word as u32) & 0x7fff_ffff;
+
+    if absolute_high_word >= 0x7ff0_0000 {
+        return x + x;
+    }
+
+    let half = if signed_high_word < 0 { -0.5 } else { 0.5 };
+    if absolute_high_word < 0x4036_0000 {
+        if absolute_high_word < 0x3e30_0000 && SHUGE + x > ONE {
+            return x;
+        }
+
+        let exponential_minus_one = fdlibm_expm1(x.abs());
+        if absolute_high_word < 0x3ff0_0000 {
+            return half
+                * (2.0 * exponential_minus_one
+                    - exponential_minus_one * exponential_minus_one
+                        / (exponential_minus_one + ONE));
+        }
+        return half
+            * (exponential_minus_one + exponential_minus_one / (exponential_minus_one + ONE));
+    }
+
+    if absolute_high_word < 0x4086_2e42 {
+        return half * fdlibm_exp(x.abs());
+    }
+
+    let low_word = bits as u32;
+    if absolute_high_word < 0x4086_33ce
+        || absolute_high_word == 0x4086_33ce && low_word <= 0x8fb9_f87d
+    {
+        let exponential = fdlibm_exp(0.5 * x.abs());
+        return (half * exponential) * exponential;
+    }
+
+    x * SHUGE
 }
 
 /// `StrictMath.cosh` (fdlibm `__ieee754_cosh`).
