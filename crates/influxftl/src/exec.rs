@@ -39,6 +39,13 @@ pub struct ScriptError {
     pub fetched: u64,
 }
 
+/// A script-valued symbol definition from the `/api/v0/exec` path.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PathParameter {
+    pub(crate) symbol: String,
+    pub(crate) script: String,
+}
+
 impl ScriptError {
     fn report(&self) -> String {
         match self.line {
@@ -109,6 +116,7 @@ pub fn execute_with_config_and_capability_tokens(
         host_config,
         capability_tokens,
         IndexMap::new(),
+        &[],
     )
 }
 
@@ -123,6 +131,7 @@ pub(crate) fn execute_with_request_context(
     host_config: &HostConfig,
     capability_tokens: &[&str],
     initial_symbols: IndexMap<String, Value>,
+    path_parameters: &[PathParameter],
 ) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
     host_config.install(&mut stack);
@@ -132,6 +141,27 @@ pub(crate) fn execute_with_request_context(
     }
     for (symbol, value) in initial_symbols {
         if let Err(err) = stack.store(&symbol, value) {
+            return Err(ScriptError::of(&err, &stack));
+        }
+    }
+    for parameter in path_parameters {
+        let initial_depth = stack.depth();
+        if let Err(err) = stack.exec_checked(&parameter.script) {
+            return Err(ScriptError::of(&err, &stack));
+        }
+        if stack.depth() != initial_depth + 1 {
+            return Err(ScriptError {
+                line: None,
+                message: "Each symbol definition must output one element.".to_owned(),
+                ops: stack.ops(),
+                fetched: stack.fetched_points(),
+            });
+        }
+        let value = match stack.pop() {
+            Ok(value) => value,
+            Err(err) => return Err(ScriptError::of(&err, &stack)),
+        };
+        if let Err(err) = stack.store(&parameter.symbol, value) {
             return Err(ScriptError::of(&err, &stack));
         }
     }

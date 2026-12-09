@@ -21,12 +21,14 @@ use warpscript::Value;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
-use crate::exec::{self, ScriptError};
+use crate::exec::{self, PathParameter, ScriptError};
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
 /// The largest script.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// The execution endpoint and the prefix before path parameters.
+const EXEC_PATH: &str = "/api/v0/exec";
 
 /// A connection: something to read a request from and to write the answer to.
 pub trait Duplex: Read + Write {}
@@ -63,6 +65,12 @@ pub enum Rejection {
     /// A method the path does not serve.
     #[error("method not allowed")]
     MethodNotAllowed,
+    /// A path parameter is not a `symbol=script` definition.
+    #[error("each path parameter must be symbol=script")]
+    MalformedPathParameter,
+    /// A path parameter contains invalid percent encoding or is not UTF-8 after decoding.
+    #[error("invalid URL encoding in path parameter")]
+    InvalidPathParameterEncoding,
     /// A script that is not UTF-8.
     #[error("the script is not UTF-8")]
     NotUtf8,
@@ -75,6 +83,8 @@ impl Rejection {
             Rejection::Malformed
             | Rejection::BadContentLength(_)
             | Rejection::InvalidGzipBody
+            | Rejection::MalformedPathParameter
+            | Rejection::InvalidPathParameterEncoding
             | Rejection::NotUtf8 => (400, "Bad Request"),
             Rejection::HeadTooLarge => (431, "Request Header Fields Too Large"),
             Rejection::BodyTooLarge => (413, "Payload Too Large"),
@@ -265,6 +275,66 @@ fn exposed_headers(headers: &[(String, String)]) -> Value {
     Value::map(entries)
 }
 
+/// Convert one `application/x-www-form-urlencoded` path component to UTF-8.
+fn decode_url_component(encoded: &str) -> Result<String, Rejection> {
+    let source_bytes = encoded.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(source_bytes.len());
+    let mut index = 0;
+    while index < source_bytes.len() {
+        match source_bytes[index] {
+            b'+' => {
+                decoded_bytes.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let Some(hex) = source_bytes.get(index + 1..index + 3) else {
+                    return Err(Rejection::InvalidPathParameterEncoding);
+                };
+                let [high_byte, low_byte] = hex else {
+                    return Err(Rejection::InvalidPathParameterEncoding);
+                };
+                let high_digit =
+                    hex_digit(*high_byte).ok_or(Rejection::InvalidPathParameterEncoding)?;
+                let low_digit =
+                    hex_digit(*low_byte).ok_or(Rejection::InvalidPathParameterEncoding)?;
+                decoded_bytes.push(high_digit * 16 + low_digit);
+                index += 3;
+            }
+            byte => {
+                decoded_bytes.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded_bytes).map_err(|_| Rejection::InvalidPathParameterEncoding)
+}
+
+/// A hexadecimal digit, when `byte` is one.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The script-valued symbols encoded in an `/api/v0/exec/<symbol>=<script>` suffix.
+fn path_parameters(path_info: &str) -> Result<Vec<PathParameter>, Rejection> {
+    path_info
+        .split('/')
+        .map(|component| {
+            let Some((encoded_symbol, encoded_script)) = component.split_once('=') else {
+                return Err(Rejection::MalformedPathParameter);
+            };
+            Ok(PathParameter {
+                symbol: decode_url_component(encoded_symbol)?,
+                script: decode_url_component(encoded_script)?,
+            })
+        })
+        .collect()
+}
+
 /// Run the script of a request and answer.
 fn exec(
     script: &[u8],
@@ -272,6 +342,7 @@ fn exec(
     host_config: &HostConfig,
     capabilities: Option<&str>,
     initial_symbols: IndexMap<String, Value>,
+    path_parameters: &[PathParameter],
 ) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
     let capability_tokens: Vec<&str> = capabilities
@@ -290,6 +361,7 @@ fn exec(
         host_config,
         &capability_tokens,
         initial_symbols,
+        path_parameters,
     ) {
         Ok(execution) => Response {
             status: 200,
@@ -346,22 +418,35 @@ fn route(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> Result<Response, Rejection> {
-    match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/api/v0/exec") => {
-            let mut initial_symbols = IndexMap::new();
-            if let Some(symbol) = request.expose_headers.as_deref() {
-                initial_symbols.insert(symbol.to_owned(), exposed_headers(&request.headers));
-            }
-            exec(
-                &request.body,
-                datastore,
-                host_config,
-                request.capabilities.as_deref(),
-                initial_symbols,
-            )
+    let target_path = request
+        .path
+        .split_once('?')
+        .map_or(request.path.as_str(), |(path, _)| path);
+    if target_path == EXEC_PATH || target_path.starts_with("/api/v0/exec/") {
+        if request.method != "POST" {
+            return Err(Rejection::MethodNotAllowed);
         }
+        let path_parameters = if target_path == EXEC_PATH {
+            Vec::new()
+        } else {
+            path_parameters(&target_path[EXEC_PATH.len() + 1..])?
+        };
+        let mut initial_symbols = IndexMap::new();
+        if let Some(symbol) = request.expose_headers.as_deref() {
+            initial_symbols.insert(symbol.to_owned(), exposed_headers(&request.headers));
+        }
+        return exec(
+            &request.body,
+            datastore,
+            host_config,
+            request.capabilities.as_deref(),
+            initial_symbols,
+            &path_parameters,
+        );
+    }
+    match (request.method.as_str(), target_path) {
         ("GET", "/health") => Ok(Response::text(200, "OK", "ok")),
-        (_, "/api/v0/exec" | "/health") => Err(Rejection::MethodNotAllowed),
+        (_, "/health") => Err(Rejection::MethodNotAllowed),
         _ => Err(Rejection::NotFound),
     }
 }

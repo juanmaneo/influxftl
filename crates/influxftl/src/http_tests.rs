@@ -176,6 +176,55 @@ fn expose_headers_stores_case_insensitive_request_headers_as_value_lists() {
 }
 
 #[test]
+fn exec_path_parameters_decode_and_store_values_before_the_body() {
+    let request = post(
+        "/api/v0/exec/sum=40+2+%2B/text=%27hello+world%27?ignored=yes",
+        "$sum $text",
+    );
+    let text = answer(&request);
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"["hello world",42]"#)
+    );
+}
+
+#[test]
+fn exec_path_parameters_must_be_symbol_definitions() {
+    let text = answer(&post("/api/v0/exec/missing", "1"));
+    assert_eq!(
+        status_and_body(&text),
+        (
+            "HTTP/1.1 400 Bad Request",
+            "each path parameter must be symbol=script"
+        )
+    );
+}
+
+#[test]
+fn exec_path_parameters_reject_invalid_url_encoding() {
+    let text = answer(&post("/api/v0/exec/value=%Q0", "$value"));
+    assert_eq!(
+        status_and_body(&text),
+        (
+            "HTTP/1.1 400 Bad Request",
+            "invalid URL encoding in path parameter"
+        )
+    );
+}
+
+#[test]
+fn exec_path_parameter_script_must_leave_one_value() {
+    let text = answer(&post("/api/v0/exec/empty=1+DROP", "$empty"));
+    assert_eq!(
+        status_and_body(&text),
+        (
+            "HTTP/1.1 500 Internal Server Error",
+            "Each symbol definition must output one element."
+        )
+    );
+}
+
+#[test]
 fn an_unrecognized_capability_header_token_fails_execution() {
     let request = post_with_capabilities("'other' CAPGET", "not-configured");
     let text = answer_with_config(&request, &capability_host_config());
