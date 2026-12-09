@@ -86,6 +86,14 @@ fn post_with_capabilities(body: &str, capabilities: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn post_exposing_headers(body: &str) -> Vec<u8> {
+    format!(
+        "POST /api/v0/exec HTTP/1.1\r\nHost: x\r\nX-Warp10-Expose-Headers: requestHeaders\r\nX-Test: one\r\nx-test: two\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
 /// The status line and the body of an answer.
 fn status_and_body(answer: &str) -> (&str, &str) {
     let (head, body) = answer.split_once("\r\n\r\n").expect("a head and a body");
@@ -155,6 +163,15 @@ fn capability_header_adds_tokens_without_overriding_host_capabilities() {
     assert_eq!(
         status_and_body(&text),
         ("HTTP/1.1 200 OK", r#"["host","second","first"]"#)
+    );
+}
+
+#[test]
+fn expose_headers_stores_case_insensitive_request_headers_as_value_lists() {
+    let text = answer(&post_exposing_headers("$requestHeaders 'X-Test' GET"));
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"[["one","two"]]"#)
     );
 }
 

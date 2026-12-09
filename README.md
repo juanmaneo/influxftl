@@ -148,7 +148,9 @@ curl --data-binary "40 2 +" http://127.0.0.1:8080/api/v0/exec      # [42]
 `POST /api/v0/exec` answers the stack as JSON (top first) with `X-Warp10-Elapsed` and
 `X-Warp10-Ops`. A failing script gets a `500` with `X-Warp10-Error-Line` and
 `X-Warp10-Error-Message`, as in Warp 10. Datastore functions (`FETCH`, `FIND`, `UPDATE`,
-`META`, `DELETE`…) use the datastore selected by the environment (`docs/DATASTORE.md`):
+`META`, `DELETE`…) use the datastore selected by the environment (`docs/DATASTORE.md`).
+To expose incoming HTTP headers to a script, set `X-Warp10-Expose-Headers` to a symbol name,
+for example `requestHeaders`; the symbol contains a map from header names to lists of values.
 
 ```sh
 # InfluxDB 3 Core: a database (created by the first write) and, if needed, a token

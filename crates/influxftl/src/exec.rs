@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use warpscript::datastore::Datastore;
 use warpscript::error::platform::PlatformError;
 use warpscript::functions::json::{JsonError, JsonOptions, to_json};
@@ -102,11 +103,37 @@ pub fn execute_with_config_and_capability_tokens(
     host_config: &HostConfig,
     capability_tokens: &[&str],
 ) -> Result<Execution, ScriptError> {
+    execute_with_request_context(
+        script,
+        datastore,
+        host_config,
+        capability_tokens,
+        IndexMap::new(),
+    )
+}
+
+/// Run a script with request-scoped capabilities and symbols installed before execution.
+///
+/// # Errors
+///
+/// A capability token, an initial symbol, the script, or its JSON result is invalid.
+pub(crate) fn execute_with_request_context(
+    script: &str,
+    datastore: Option<Arc<dyn Datastore>>,
+    host_config: &HostConfig,
+    capability_tokens: &[&str],
+    initial_symbols: IndexMap<String, Value>,
+) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
     host_config.install(&mut stack);
     stack.set_datastore(datastore);
     if let Err(err) = add_capability_tokens(&mut stack, capability_tokens) {
         return Err(ScriptError::of(&err, &stack));
+    }
+    for (symbol, value) in initial_symbols {
+        if let Err(err) = stack.store(&symbol, value) {
+            return Err(ScriptError::of(&err, &stack));
+        }
     }
     stack
         .exec_checked(script)

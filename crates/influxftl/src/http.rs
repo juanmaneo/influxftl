@@ -16,6 +16,8 @@ use std::thread;
 use std::time::Instant;
 
 use flate2::read::MultiGzDecoder;
+use indexmap::IndexMap;
+use warpscript::Value;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
@@ -90,7 +92,9 @@ struct Request {
     method: String,
     path: String,
     body: Vec<u8>,
+    headers: Vec<(String, String)>,
     capabilities: Option<String>,
+    expose_headers: Option<String>,
 }
 
 /// The failure of reading a request: the connection, or the request.
@@ -134,6 +138,8 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
     let mut content_type = None;
     let mut content_encoding = None;
     let mut capabilities = None;
+    let mut expose_headers = None;
+    let mut headers = Vec::new();
     loop {
         let header = read_line(reader, &mut budget)?;
         if header.is_empty() {
@@ -143,6 +149,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             return Err(Rejection::Malformed.into());
         };
         let value = value.trim();
+        headers.push((name.to_owned(), value.to_owned()));
         if name.eq_ignore_ascii_case("content-length") {
             length = value
                 .parse::<usize>()
@@ -153,6 +160,8 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
             content_encoding = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("x-warp10-capabilities") && capabilities.is_none() {
             capabilities = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-warp10-expose-headers") && expose_headers.is_none() {
+            expose_headers = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.eq_ignore_ascii_case("chunked")
         {
@@ -191,7 +200,9 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
         method: method.to_owned(),
         path: path.to_owned(),
         body,
+        headers,
         capabilities,
+        expose_headers,
     })
 }
 
@@ -233,12 +244,34 @@ fn header_value(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+/// The request headers as a WarpScript map of header names to lists of values.
+fn exposed_headers(headers: &[(String, String)]) -> Value {
+    let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
+    for (name, value) in headers {
+        if let Some((_, values)) = grouped
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            values.push(Value::from(value.as_str()));
+        } else {
+            grouped.push((name.clone(), vec![Value::from(value.as_str())]));
+        }
+    }
+    let entries = IndexMap::from_iter(
+        grouped
+            .into_iter()
+            .map(|(name, values)| (Value::from(name), Value::list(values))),
+    );
+    Value::map(entries)
+}
+
 /// Run the script of a request and answer.
 fn exec(
     script: &[u8],
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
     capabilities: Option<&str>,
+    initial_symbols: IndexMap<String, Value>,
 ) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
     let capability_tokens: Vec<&str> = capabilities
@@ -251,11 +284,12 @@ fn exec(
         })
         .unwrap_or_default();
     let start = Instant::now();
-    let mut response = match exec::execute_with_config_and_capability_tokens(
+    let mut response = match exec::execute_with_request_context(
         script,
         datastore,
         host_config,
         &capability_tokens,
+        initial_symbols,
     ) {
         Ok(execution) => Response {
             status: 200,
@@ -313,12 +347,19 @@ fn route(
     host_config: &HostConfig,
 ) -> Result<Response, Rejection> {
     match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/api/v0/exec") => exec(
-            &request.body,
-            datastore,
-            host_config,
-            request.capabilities.as_deref(),
-        ),
+        ("POST", "/api/v0/exec") => {
+            let mut initial_symbols = IndexMap::new();
+            if let Some(symbol) = request.expose_headers.as_deref() {
+                initial_symbols.insert(symbol.to_owned(), exposed_headers(&request.headers));
+            }
+            exec(
+                &request.body,
+                datastore,
+                host_config,
+                request.capabilities.as_deref(),
+                initial_symbols,
+            )
+        }
         ("GET", "/health") => Ok(Response::text(200, "OK", "ok")),
         (_, "/api/v0/exec" | "/health") => Err(Rejection::MethodNotAllowed),
         _ => Err(Rejection::NotFound),
