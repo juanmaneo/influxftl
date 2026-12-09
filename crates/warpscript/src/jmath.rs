@@ -1,6 +1,7 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin` and `ieee_remainder` follow the algorithms of fdlibm's e_asin.c and e_remainder.c:
+// `asin`, `acos` and `ieee_remainder` follow the algorithms of fdlibm's e_asin.c, e_acos.c and
+// e_remainder.c:
 //   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -280,6 +281,98 @@ pub fn asin(input: f64) -> f64 {
         -result
     } else {
         result
+    }
+}
+
+/// `StrictMath.acos` (fdlibm `__ieee754_acos`), with the same raw-bit results as OpenJDK 27.
+/// NaN is returned unchanged; out-of-domain inputs produce Java's negative quiet NaN.
+pub fn acos(input: f64) -> f64 {
+    const ONE: f64 = f64::from_bits(0x3ff0_0000_0000_0000);
+    const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
+    const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
+    const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
+    const P_S0: f64 = f64::from_bits(0x3fc5_5555_5555_5555);
+    const P_S1: f64 = f64::from_bits(0xbfd4_d612_03eb_6f7d);
+    const P_S2: f64 = f64::from_bits(0x3fc9_c155_0e88_4455);
+    const P_S3: f64 = f64::from_bits(0xbfa4_8228_b568_8f3b);
+    const P_S4: f64 = f64::from_bits(0x3f49_efe0_7501_b288);
+    const P_S5: f64 = f64::from_bits(0x3f02_3de1_0dfd_f709);
+    const Q_S1: f64 = f64::from_bits(0xc003_3a27_1c8a_2d4b);
+    const Q_S2: f64 = f64::from_bits(0x4000_2ae5_9c59_8ac8);
+    const Q_S3: f64 = f64::from_bits(0xbfe6_066c_1b8d_0159);
+    const Q_S4: f64 = f64::from_bits(0x3fb3_b8c5_b12e_9282);
+
+    if input.is_nan() {
+        return input;
+    }
+    let magnitude = input.to_bits() & 0x7fff_ffff_ffff_ffff;
+    if magnitude >= 0x3ff0_0000_0000_0000 {
+        return if magnitude == 0x3ff0_0000_0000_0000 {
+            if input.is_sign_negative() {
+                PI + 2.0 * PIO2_LO
+            } else {
+                0.0
+            }
+        } else {
+            f64::from_bits(0xfff8_0000_0000_0000)
+        };
+    }
+
+    if magnitude < 0x3fe0_0000_0000_0000 {
+        if magnitude <= 0x3c60_0000_0000_0000 {
+            return PIO2_HI + PIO2_LO;
+        }
+        let square = input * input;
+        let numerator = square
+            * (P_S0
+                + square
+                    * (P_S1 + square * (P_S2 + square * (P_S3 + square * (P_S4 + square * P_S5)))));
+        let denominator = ONE + square * (Q_S1 + square * (Q_S2 + square * (Q_S3 + square * Q_S4)));
+        let ratio = numerator / denominator;
+        return PIO2_HI - (input - (PIO2_LO - input * ratio));
+    }
+
+    if input.is_sign_negative() {
+        // Preserve fdlibm's operation order; in this branch the sum stays within [0, 0.5].
+        #[allow(clippy::manual_midpoint)]
+        let half_remainder = (ONE + input) * 0.5;
+        let numerator = half_remainder
+            * (P_S0
+                + half_remainder
+                    * (P_S1
+                        + half_remainder
+                            * (P_S2
+                                + half_remainder
+                                    * (P_S3 + half_remainder * (P_S4 + half_remainder * P_S5)))));
+        let denominator = ONE
+            + half_remainder
+                * (Q_S1
+                    + half_remainder * (Q_S2 + half_remainder * (Q_S3 + half_remainder * Q_S4)));
+        let square_root = half_remainder.sqrt();
+        let ratio = numerator / denominator;
+        let correction = ratio * square_root - PIO2_LO;
+        PI - 2.0 * (square_root + correction)
+    } else {
+        let half_remainder = (ONE - input) * 0.5;
+        let square_root = half_remainder.sqrt();
+        let truncated_square_root = f64::from_bits(square_root.to_bits() & 0xffff_ffff_0000_0000);
+        let correction = (half_remainder - truncated_square_root * truncated_square_root)
+            / (square_root + truncated_square_root);
+        let numerator = half_remainder
+            * (P_S0
+                + half_remainder
+                    * (P_S1
+                        + half_remainder
+                            * (P_S2
+                                + half_remainder
+                                    * (P_S3 + half_remainder * (P_S4 + half_remainder * P_S5)))));
+        let denominator = ONE
+            + half_remainder
+                * (Q_S1
+                    + half_remainder * (Q_S2 + half_remainder * (Q_S3 + half_remainder * Q_S4)));
+        let ratio = numerator / denominator;
+        let square_root_correction = ratio * square_root + correction;
+        2.0 * (truncated_square_root + square_root_correction)
     }
 }
 

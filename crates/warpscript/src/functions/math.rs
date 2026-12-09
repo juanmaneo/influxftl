@@ -182,7 +182,7 @@ unary_functions! {
     abs => "ABS", Unary::Both(jmath::abs_long, f64::abs);
     cos => "COS", Unary::Double(f64::cos);
     cosh => "COSH", Unary::Double(f64::cosh);
-    acos => "ACOS", Unary::Double(f64::acos);
+    acos => "ACOS", Unary::Double(jmath::acos);
     sin => "SIN", Unary::Double(f64::sin);
     sinh => "SINH", Unary::Double(f64::sinh);
     asin => "ASIN", Unary::Double(jmath::asin);

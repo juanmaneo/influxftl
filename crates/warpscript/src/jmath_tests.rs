@@ -201,6 +201,43 @@ fn asin_matches_openjdk_strict_math_bit_for_bit() {
 }
 
 #[test]
+fn acos_matches_openjdk_strict_math_bit_for_bit() {
+    let cases = [
+        (0x0000_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x8000_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x0000_0000_0000_0001, 0x3ff9_21fb_5444_2d18),
+        (0x000f_ffff_ffff_ffff, 0x3ff9_21fb_5444_2d18),
+        (0x0010_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x3c5f_ffff_ffff_ffff, 0x3ff9_21fb_5444_2d18),
+        (0x3c60_0000_0000_0000, 0x3ff9_21fb_5444_2d18),
+        (0x3c60_0000_0000_0001, 0x3ff9_21fb_5444_2d18),
+        (0x3fdf_ffff_ffff_ffff, 0x3ff0_c152_382d_7366),
+        (0x3fe0_0000_0000_0000, 0x3ff0_c152_382d_7366),
+        (0x3fe0_0000_0000_0001, 0x3ff0_c152_382d_7365),
+        (0xbfdf_ffff_ffff_ffff, 0x4000_c152_382d_7365),
+        (0xbfe0_0000_0000_0000, 0x4000_c152_382d_7366),
+        (0xbfe0_0000_0000_0001, 0x4000_c152_382d_7366),
+        (0x3fe8_0000_0000_0000, 0x3fe7_20a3_92c1_d955),
+        (0xbfe8_0000_0000_0000, 0x4003_59d2_6f93_b6c3),
+        (0x3fec_cccc_cccc_cccd, 0x3fdc_dd9f_8f92_2e98),
+        (0x3fef_3333_3333_3333, 0x3fcc_ae7f_bb1b_499a),
+        (0x3fef_ffff_ffff_fffe, 0x3e56_a09e_667f_3bcd),
+        (0x3fef_ffff_ffff_ffff, 0x3e50_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0xbff0_0000_0000_0000, 0x4009_21fb_5444_2d18),
+        (0x3ff0_0000_0000_0001, 0xfff8_0000_0000_0000),
+        (0xbff0_0000_0000_0001, 0xfff8_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0xfff8_0000_0000_0000),
+        (0xfff0_0000_0000_0000, 0xfff8_0000_0000_0000),
+        (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+        (0xfff8_0000_0000_1234, 0xfff8_0000_0000_1234),
+    ];
+    for (input, expected) in cases {
+        assert_bits(acos(f64::from_bits(input)), f64::from_bits(expected));
+    }
+}
+
+#[test]
 fn ieee_remainder_matches_java() {
     assert_bits(ieee_remainder(5.0, 3.0), -1.0);
     assert_bits(ieee_remainder(7.0, 2.0), -1.0);

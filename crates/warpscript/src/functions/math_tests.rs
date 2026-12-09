@@ -97,7 +97,7 @@ fn seeded_generator_replays_java_util_random() {
 #[test]
 fn unary_double_functions() {
     assert_top("1 COS", 0.5403023058681398);
-    // `Math.cosh(1.0)` still differs by 1 ulp from host libm; `ASIN` follows fdlibm now.
+    // `Math.cosh(1.0)` still differs by 1 ulp from host libm; `ASIN` and `ACOS` follow fdlibm now.
     assert_top("0 COSH", 1.0);
     assert_top("0.5 ACOS", 1.0471975511965979);
     assert_top("1 SIN", 0.8414709848078965);
