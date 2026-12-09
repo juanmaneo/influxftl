@@ -1,0 +1,110 @@
+// Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
+
+//! Public-API tests of the `/api/v0/exec` path-parameter contract.
+
+use std::error::Error;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+use influxftl::http;
+
+fn post(path: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn exchange(request: &[u8]) -> Result<String, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let destination = listener.local_addr()?;
+    let mut client = TcpStream::connect(destination)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(request)?;
+
+    let server = thread::spawn(move || http::serve(&listener, Some(1), None));
+    let mut response = String::new();
+    let response_result = client.read_to_string(&mut response);
+    let server_result = server
+        .join()
+        .map_err(|_| io::Error::other("the HTTP server thread panicked"))
+        .and_then(|result| result);
+    response_result?;
+    server_result?;
+    Ok(response)
+}
+
+fn response_parts(response: &str) -> Result<(&str, &str), Box<dyn Error>> {
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::other("the HTTP response has no header/body separator"))?;
+    let status = headers
+        .lines()
+        .next()
+        .ok_or_else(|| io::Error::other("the HTTP response has no status line"))?;
+    Ok((status, body))
+}
+
+#[test]
+fn exec_path_parameters_decode_before_the_script_and_ignore_the_query() -> Result<(), Box<dyn Error>>
+{
+    let request = post(
+        "/api/v0/exec/sum=40+2+%2B/text=%27hello+world%27?ignored=yes",
+        "$sum $text",
+    );
+    let response = exchange(&request)?;
+    assert_eq!(
+        response_parts(&response)?,
+        ("HTTP/1.1 200 OK", r#"["hello world",42]"#)
+    );
+    Ok(())
+}
+
+#[test]
+fn exec_path_parameters_reject_malformed_definitions_and_encodings() -> Result<(), Box<dyn Error>> {
+    for (path, expected_body) in [
+        (
+            "/api/v0/exec/missing",
+            "each path parameter must be symbol=script",
+        ),
+        (
+            "/api/v0/exec/value=%",
+            "invalid URL encoding in path parameter",
+        ),
+        (
+            "/api/v0/exec/value=%0",
+            "invalid URL encoding in path parameter",
+        ),
+        (
+            "/api/v0/exec/value=%Q0",
+            "invalid URL encoding in path parameter",
+        ),
+        (
+            "/api/v0/exec/value=%FF",
+            "invalid URL encoding in path parameter",
+        ),
+    ] {
+        let response = exchange(&post(path, "$value"))?;
+        assert_eq!(
+            response_parts(&response)?,
+            ("HTTP/1.1 400 Bad Request", expected_body)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn exec_path_parameter_scripts_must_leave_exactly_one_value() -> Result<(), Box<dyn Error>> {
+    let response = exchange(&post("/api/v0/exec/empty=1+DROP", "$empty"))?;
+    assert_eq!(
+        response_parts(&response)?,
+        (
+            "HTTP/1.1 500 Internal Server Error",
+            "Each symbol definition must output one element."
+        )
+    );
+    Ok(())
+}
