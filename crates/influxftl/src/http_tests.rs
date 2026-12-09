@@ -154,6 +154,64 @@ fn a_script_is_run_and_the_stack_answered() {
 }
 
 #[test]
+fn script_headers_are_returned_and_exposed_to_cross_origin_clients() {
+    let text = answer(&post(
+        "/api/v0/exec",
+        "'X-Trace' 'abc' HEADER 'X-Count' 42 HEADER 1",
+    ));
+    assert_eq!(status_and_body(&text), ("HTTP/1.1 200 OK", "[1]"));
+    assert!(text.contains("X-Trace: abc\r\n"), "{text}");
+    assert!(text.contains("X-Count: 42\r\n"), "{text}");
+    assert!(
+        text.contains("Access-Control-Expose-Headers: X-Trace,X-Count\r\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn script_headers_are_returned_when_the_script_fails() {
+    let text = answer(&post(
+        "/api/v0/exec",
+        "'X-Trace' 'kept' HEADER\n1 DROP DROP",
+    ));
+    assert!(
+        text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("X-Trace: kept\r\n"), "{text}");
+    assert!(
+        text.contains("Access-Control-Expose-Headers: X-Trace\r\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn removing_the_last_script_header_still_exposes_an_empty_header_list() {
+    let text = answer(&post(
+        "/api/v0/exec",
+        "'X-Trace' 'gone' HEADER 'X-Trace' NULL HEADER",
+    ));
+    assert!(!text.contains("X-Trace: gone\r\n"), "{text}");
+    assert!(
+        text.contains("Access-Control-Expose-Headers: \r\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn invalid_or_reserved_script_headers_are_not_written() {
+    let text = answer(&post(
+        "/api/v0/exec",
+        "'X-Bad: Injected' 'bad' HEADER 'X-Warp10-Ops' 'forged' HEADER 1",
+    ));
+    assert!(!text.contains("X-Bad: Injected: bad\r\n"), "{text}");
+    assert!(!text.contains("X-Warp10-Ops: forged\r\n"), "{text}");
+    assert_eq!(text.matches("X-Warp10-Ops:").count(), 1, "{text}");
+    assert!(!super::valid_header_content("bad\r\nInjected: yes"));
+    assert!(!super::valid_header_name("X-Bad: Injected"));
+}
+
+#[test]
 fn capability_header_adds_tokens_without_overriding_host_capabilities() {
     let request = post_with_capabilities(
         "'first' CAPGET 'other' CAPGET 'shared' CAPGET",

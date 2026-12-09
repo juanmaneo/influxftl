@@ -23,6 +23,8 @@ pub struct Execution {
     pub ops: u64,
     /// The number of datapoints returned by datastore fetches.
     pub fetched: u64,
+    /// The response headers set by the script, when `HEADER` was used.
+    pub response_headers: Option<Vec<(String, String)>>,
 }
 
 /// A script that failed.
@@ -37,6 +39,8 @@ pub struct ScriptError {
     pub ops: u64,
     /// The number of datapoints returned by datastore fetches before the failure.
     pub fetched: u64,
+    /// The response headers set by the script before the failure, when `HEADER` was used.
+    pub response_headers: Option<Vec<(String, String)>>,
 }
 
 /// A script-valued symbol definition from the `/api/v0/exec` path.
@@ -72,6 +76,7 @@ impl ScriptError {
             message,
             ops: stack.ops(),
             fetched: stack.fetched_points(),
+            response_headers: script_response_headers(stack),
         }
     }
 }
@@ -164,6 +169,7 @@ pub(crate) fn execute_with_request_context(
                 message: "Each symbol definition must output one element.".to_owned(),
                 ops: stack.ops(),
                 fetched: stack.fetched_points(),
+                response_headers: script_response_headers(&stack),
             });
         }
         let value = match stack.pop() {
@@ -190,6 +196,7 @@ pub(crate) fn execute_with_request_context(
     };
     let ops = stack.ops();
     let fetched = stack.fetched_points();
+    let response_headers = script_response_headers(&stack);
     let json = to_json(&Value::list(levels), options).map_err(|err| ScriptError {
         line: None,
         message: match err {
@@ -200,8 +207,35 @@ pub(crate) fn execute_with_request_context(
         },
         ops,
         fetched,
+        response_headers: response_headers.clone(),
     })?;
-    Ok(Execution { json, ops, fetched })
+    Ok(Execution {
+        json,
+        ops,
+        fetched,
+        response_headers,
+    })
+}
+
+/// The response headers selected by `HEADER`, if any.
+fn script_response_headers(stack: &Stack) -> Option<Vec<(String, String)>> {
+    let Some(Value::Map(header_map)) =
+        stack.attribute(warpscript::functions::runtime::ATTRIBUTE_HEADERS)
+    else {
+        return None;
+    };
+    let entries = header_map.borrow();
+    Some(
+        entries
+            .iter()
+            .filter_map(|(name, value)| match (name, value) {
+                (Value::String(name), Value::String(value)) => {
+                    Some((name.as_ref().to_owned(), value.as_ref().to_owned()))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The map of symbols selected by `EXPORT`, if any.

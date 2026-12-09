@@ -220,7 +220,7 @@ fn read_request(reader: &mut dyn BufRead) -> Result<Request, ReadFailure> {
 struct Response {
     status: u16,
     reason: &'static str,
-    headers: Vec<(&'static str, String)>,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -229,7 +229,10 @@ impl Response {
         Response {
             status,
             reason,
-            headers: vec![("Content-Type", "text/plain;charset=utf-8".to_owned())],
+            headers: vec![(
+                "Content-Type".to_owned(),
+                "text/plain;charset=utf-8".to_owned(),
+            )],
             body: body.as_bytes().to_vec(),
         }
     }
@@ -252,6 +255,66 @@ impl Response {
 /// The answer to a header value: a line.
 fn header_value(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
+}
+
+/// Whether a response header name contains only HTTP token characters.
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Whether a response header value contains no line breaks or other forbidden controls.
+fn valid_header_content(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
+}
+
+/// Add script headers without allowing them to replace built-in response headers or inject lines.
+fn append_script_headers(response: &mut Response, script_headers: Option<Vec<(String, String)>>) {
+    let Some(entries) = script_headers else {
+        return;
+    };
+    let mut exposed = Vec::new();
+    for (name, value) in entries {
+        let replaces_existing = response
+            .headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name));
+        let replaces_timeunit = name.eq_ignore_ascii_case("X-Warp10-Timeunit");
+        if !valid_header_name(&name)
+            || !valid_header_content(&value)
+            || replaces_existing
+            || replaces_timeunit
+        {
+            continue;
+        }
+        exposed.push(name.clone());
+        response.headers.push((name, value));
+    }
+    response.headers.push((
+        "Access-Control-Expose-Headers".to_owned(),
+        exposed.join(","),
+    ));
 }
 
 /// The request headers as a WarpScript map of header names to lists of values.
@@ -355,7 +418,7 @@ fn exec(
         })
         .unwrap_or_default();
     let start = Instant::now();
-    let mut response = match exec::execute_with_request_context(
+    let (mut response, script_headers) = match exec::execute_with_request_context(
         script,
         datastore,
         host_config,
@@ -364,50 +427,65 @@ fn exec(
         path_parameters,
         ExportBehavior::Append,
     ) {
-        Ok(execution) => Response {
-            status: 200,
-            reason: "OK",
-            headers: vec![
-                ("Content-Type", "application/json;charset=utf-8".to_owned()),
-                ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
-                ("X-Warp10-Ops", execution.ops.to_string()),
-                ("X-Warp10-Fetched", execution.fetched.to_string()),
-            ],
-            body: execution.json.into_bytes(),
-        },
+        Ok(execution) => {
+            let script_headers = execution.response_headers;
+            let response = Response {
+                status: 200,
+                reason: "OK",
+                headers: vec![
+                    (
+                        "Content-Type".to_owned(),
+                        "application/json;charset=utf-8".to_owned(),
+                    ),
+                    (
+                        "X-Warp10-Elapsed".to_owned(),
+                        start.elapsed().as_nanos().to_string(),
+                    ),
+                    ("X-Warp10-Ops".to_owned(), execution.ops.to_string()),
+                    ("X-Warp10-Fetched".to_owned(), execution.fetched.to_string()),
+                ],
+                body: execution.json.into_bytes(),
+            };
+            (response, script_headers)
+        }
         Err(ScriptError {
             line,
             message,
             ops,
             fetched,
+            response_headers,
         }) => {
             let mut response = Response::text(500, "Internal Server Error", &message);
+            response.headers.push((
+                "X-Warp10-Elapsed".to_owned(),
+                start.elapsed().as_nanos().to_string(),
+            ));
             response
                 .headers
-                .push(("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()));
-            response.headers.push(("X-Warp10-Ops", ops.to_string()));
+                .push(("X-Warp10-Ops".to_owned(), ops.to_string()));
             response
                 .headers
-                .push(("X-Warp10-Fetched", fetched.to_string()));
+                .push(("X-Warp10-Fetched".to_owned(), fetched.to_string()));
             response
                 .headers
-                .push(("X-Warp10-Error-Message", header_value(&message)));
+                .push(("X-Warp10-Error-Message".to_owned(), header_value(&message)));
             if let Some(line) = line {
                 response
                     .headers
-                    .push(("X-Warp10-Error-Line", line.to_string()));
+                    .push(("X-Warp10-Error-Line".to_owned(), line.to_string()));
             }
-            response
+            (response, response_headers)
         }
     };
+    append_script_headers(&mut response, script_headers);
     response
         .headers
-        .push(("Access-Control-Allow-Origin", "*".to_owned()));
+        .push(("Access-Control-Allow-Origin".to_owned(), "*".to_owned()));
     response
         .headers
-        .push(("X-Warp10-Timeunit", "1000000".to_owned()));
+        .push(("X-Warp10-Timeunit".to_owned(), "1000000".to_owned()));
     response.headers.push((
-        "Access-Control-Expose-Headers",
+        "Access-Control-Expose-Headers".to_owned(),
         "X-Warp10-Elapsed, X-Warp10-Ops, X-Warp10-Fetched, X-Warp10-Timeunit".to_owned(),
     ));
     Ok(response)
