@@ -18,7 +18,7 @@ use warpscript::gts::{GeoTimeSerie, Metadata, NO_ELEVATION, NO_LOCATION};
 use warpscript::selector::MetadataSelectorMatcher;
 
 use super::error::InfluxError;
-use super::lineprotocol::{meta_line, series_lines};
+use super::lineprotocol::{meta_line, series_key, series_lines};
 use super::schema::{
     ELEVATION, HHCODE, META_ATTRIBUTES, META_CLASS, META_DELETED, META_LABELS, META_TABLE,
     VALUE_BOOLEAN, VALUE_DOUBLE, VALUE_LONG, VALUE_STRING, VALUE_TYPE, is_deleted_table,
@@ -554,8 +554,12 @@ impl InfluxDatastore {
     fn update_attributes(&self, metadata: &[Metadata], delta: bool) -> Result<(), StoreError> {
         let named_series: Vec<(&str, &Metadata)> = metadata
             .iter()
-            .map(|meta| Ok((named(meta)?, meta)))
-            .collect::<Result<_, DatastoreError>>()?;
+            .map(|meta| {
+                let class = named(meta)?;
+                series_key(class, &meta.labels)?;
+                Ok((class, meta))
+            })
+            .collect::<Result<_, StoreError>>()?;
         let classes: BTreeSet<&str> = named_series.iter().map(|(class, _)| *class).collect();
         let schema = self.schema()?;
         let mut states = self.attributes(&schema, Some(&classes))?;

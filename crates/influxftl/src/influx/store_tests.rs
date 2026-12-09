@@ -1273,6 +1273,37 @@ fn attributes_of_a_series_that_cannot_be_stored_fail_the_update() {
 }
 
 #[test]
+fn metadata_updates_refuse_series_identities_an_update_cannot_write() {
+    let invalid = [
+        (
+            metadata("cpu", &[("time", "x")], &[]),
+            "'time' cannot be the name of a label stored in InfluxDB 3: it is a column of the datapoints",
+        ),
+        (
+            metadata("cpu", &[("host", "")], &[]),
+            "the label 'host' has an empty value, which cannot be stored in InfluxDB 3",
+        ),
+        (
+            metadata("_influxftl_series", &[], &[]),
+            "'_influxftl_series' cannot be the name of a class stored in InfluxDB 3: it is the table of the attributes",
+        ),
+    ];
+    for delta in [false, true] {
+        for (series_metadata, reason) in &invalid {
+            let fake = Fake::default();
+            let failure =
+                message(store(&fake).update_metadata(std::slice::from_ref(series_metadata), delta));
+            assert_eq!(
+                failure,
+                format!("update metadata failed on the datastore: {reason}")
+            );
+            assert_eq!(fake.queries(), Vec::<String>::new());
+            assert_eq!(fake.writes(), Vec::<String>::new());
+        }
+    }
+}
+
+#[test]
 fn a_clock_that_is_out_of_range_fails_the_update_of_attributes() {
     let fake = attributes_fake(5, false);
     let datastore = InfluxDatastore::with_clock(Box::new(fake.clone()), || i64::MAX);
