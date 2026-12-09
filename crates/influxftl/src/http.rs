@@ -21,7 +21,7 @@ use warpscript::Value;
 use warpscript::datastore::Datastore;
 
 use crate::HostConfig;
-use crate::exec::{self, PathParameter, ScriptError};
+use crate::exec::{self, ExportBehavior, PathParameter, ScriptError};
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
@@ -362,6 +362,7 @@ fn exec(
         &capability_tokens,
         initial_symbols,
         path_parameters,
+        ExportBehavior::Append,
     ) {
         Ok(execution) => Response {
             status: 200,

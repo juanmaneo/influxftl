@@ -225,6 +225,36 @@ fn exec_path_parameter_script_must_leave_one_value() {
 }
 
 #[test]
+fn exec_appends_a_named_export_to_the_result_stack() {
+    let text = answer(&post("/api/v0/exec", "42 'answer' STORE 'answer' EXPORT"));
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"[{"answer":42}]"#)
+    );
+}
+
+#[test]
+fn exec_exports_only_the_requested_symbols_and_uses_null_for_missing_symbols() {
+    let text = answer(&post(
+        "/api/v0/exec",
+        "42 'answer' STORE [ 'answer' 'missing' ] EXPORT",
+    ));
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"[{"answer":42,"missing":null}]"#)
+    );
+}
+
+#[test]
+fn exec_exports_all_symbols_when_export_receives_null() {
+    let text = answer(&post("/api/v0/exec", "42 'answer' STORE [ NULL ] EXPORT"));
+    assert_eq!(
+        status_and_body(&text),
+        ("HTTP/1.1 200 OK", r#"[{"answer":42}]"#)
+    );
+}
+
+#[test]
 fn an_unrecognized_capability_header_token_fails_execution() {
     let request = post_with_capabilities("'other' CAPGET", "not-configured");
     let text = answer_with_config(&request, &capability_host_config());

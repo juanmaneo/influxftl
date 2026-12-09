@@ -46,6 +46,13 @@ pub(crate) struct PathParameter {
     pub(crate) script: String,
 }
 
+/// Whether the execution JSON includes symbols selected by `EXPORT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportBehavior {
+    Omit,
+    Append,
+}
+
 impl ScriptError {
     fn report(&self) -> String {
         match self.line {
@@ -117,6 +124,7 @@ pub fn execute_with_config_and_capability_tokens(
         capability_tokens,
         IndexMap::new(),
         &[],
+        ExportBehavior::Omit,
     )
 }
 
@@ -132,6 +140,7 @@ pub(crate) fn execute_with_request_context(
     capability_tokens: &[&str],
     initial_symbols: IndexMap<String, Value>,
     path_parameters: &[PathParameter],
+    export_behavior: ExportBehavior,
 ) -> Result<Execution, ScriptError> {
     let mut stack = Stack::new();
     host_config.install(&mut stack);
@@ -169,7 +178,12 @@ pub(crate) fn execute_with_request_context(
         .exec_checked(script)
         .map_err(|err| ScriptError::of(&err, &stack))?;
     // The stack, top first.
-    let levels: Vec<Value> = stack.elements().iter().rev().cloned().collect();
+    let mut levels: Vec<Value> = stack.elements().iter().rev().cloned().collect();
+    if export_behavior == ExportBehavior::Append
+        && let Some(exported_symbols) = exported_symbols(&stack)
+    {
+        levels.insert(0, exported_symbols);
+    }
     let options = JsonOptions {
         max_size: stack.limits.max_json,
         ..JsonOptions::default()
@@ -188,6 +202,36 @@ pub(crate) fn execute_with_request_context(
         fetched,
     })?;
     Ok(Execution { json, ops, fetched })
+}
+
+/// The map of symbols selected by `EXPORT`, if any.
+fn exported_symbols(stack: &Stack) -> Option<Value> {
+    let Some(Value::Set(exported)) =
+        stack.attribute(warpscript::functions::runtime::ATTRIBUTE_EXPORTED_SYMBOLS)
+    else {
+        return None;
+    };
+    let exported = exported.borrow();
+    if exported.is_empty() {
+        return None;
+    }
+    let mut symbols = IndexMap::new();
+    if exported.contains(&Value::Null) {
+        for (symbol, value) in stack.symbols() {
+            symbols.insert(Value::from(symbol.as_str()), value.clone());
+        }
+    } else {
+        for exported_symbol in exported.iter() {
+            if let Value::String(name) = exported_symbol {
+                let value = match stack.symbols().get(name.as_ref()) {
+                    Some(value) => value.clone(),
+                    None => Value::Null,
+                };
+                symbols.insert(exported_symbol.clone(), value);
+            }
+        }
+    }
+    Some(Value::map(symbols))
 }
 
 /// Grant capabilities carried by tokens resolved by the host.
