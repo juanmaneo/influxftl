@@ -236,32 +236,37 @@ fn exec(
 ) -> Result<Response, Rejection> {
     let script = std::str::from_utf8(script).map_err(|_| Rejection::NotUtf8)?;
     let start = Instant::now();
-    Ok(
-        match exec::execute_with_config(script, datastore, host_config) {
-            Ok(execution) => Response {
-                status: 200,
-                reason: "OK",
-                headers: vec![
-                    ("Content-Type", "application/json;charset=utf-8".to_owned()),
-                    ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
-                    ("X-Warp10-Ops", execution.ops.to_string()),
-                ],
-                body: execution.json.into_bytes(),
-            },
-            Err(ScriptError { line, message }) => {
-                let mut response = Response::text(500, "Internal Server Error", &message);
+    let mut response = match exec::execute_with_config(script, datastore, host_config) {
+        Ok(execution) => Response {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                ("Content-Type", "application/json;charset=utf-8".to_owned()),
+                ("X-Warp10-Elapsed", start.elapsed().as_nanos().to_string()),
+                ("X-Warp10-Ops", execution.ops.to_string()),
+            ],
+            body: execution.json.into_bytes(),
+        },
+        Err(ScriptError { line, message }) => {
+            let mut response = Response::text(500, "Internal Server Error", &message);
+            response
+                .headers
+                .push(("X-Warp10-Error-Message", header_value(&message)));
+            if let Some(line) = line {
                 response
                     .headers
-                    .push(("X-Warp10-Error-Message", header_value(&message)));
-                if let Some(line) = line {
-                    response
-                        .headers
-                        .push(("X-Warp10-Error-Line", line.to_string()));
-                }
-                response
+                    .push(("X-Warp10-Error-Line", line.to_string()));
             }
-        },
-    )
+            response
+        }
+    };
+    response
+        .headers
+        .push(("Access-Control-Allow-Origin", "*".to_owned()));
+    response
+        .headers
+        .push(("X-Warp10-Timeunit", "1000000".to_owned()));
+    Ok(response)
 }
 
 /// The answer to a request.

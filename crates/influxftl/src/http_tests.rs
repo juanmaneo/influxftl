@@ -99,6 +99,11 @@ fn a_script_is_run_and_the_stack_answered() {
     assert!(text.contains("X-Warp10-Ops: 3\r\n"), "{text}");
     assert!(text.contains("X-Warp10-Elapsed: "), "{text}");
     assert!(
+        text.contains("Access-Control-Allow-Origin: *\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("X-Warp10-Timeunit: 1000000\r\n"), "{text}");
+    assert!(
         text.contains("Content-Length: 3\r\nConnection: close\r\n"),
         "{text}"
     );
@@ -154,6 +159,11 @@ fn a_script_that_fails_is_answered_with_its_line_and_message() {
     let (status, body) = status_and_body(&text);
     assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
     assert!(body.contains("Empty stack."), "{body}");
+    assert!(
+        text.contains("Access-Control-Allow-Origin: *\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("X-Warp10-Timeunit: 1000000\r\n"), "{text}");
     assert!(text.contains("X-Warp10-Error-Line: 2\r\n"), "{text}");
     assert!(
         text.contains("X-Warp10-Error-Message: Exception at '"),
