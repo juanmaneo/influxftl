@@ -488,6 +488,12 @@ fn exec(
         "Access-Control-Expose-Headers".to_owned(),
         "X-Warp10-Elapsed, X-Warp10-Ops, X-Warp10-Fetched, X-Warp10-Timeunit".to_owned(),
     ));
+    if response.status == 500 {
+        response.headers.push((
+            "Access-Control-Expose-Headers".to_owned(),
+            "X-Warp10-Error-Line,X-Warp10-Error-Message".to_owned(),
+        ));
+    }
     Ok(response)
 }
 
