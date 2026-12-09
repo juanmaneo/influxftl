@@ -351,7 +351,7 @@ impl Value {
     }
 
     /// `true` when both values are the same object (Java `==` on references), used by
-    /// identity-based equality of macros, functions and contexts.
+    /// identity-sensitive comparisons in WarpScript.
     pub fn same_object(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),

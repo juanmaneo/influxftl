@@ -315,13 +315,32 @@ fn mode_lists_the_most_frequent_values() {
         "NEWGTS 1 NaN NaN NaN true ADDVALUE 2 NaN NaN NaN false ADDVALUE 3 NaN NaN NaN false ADDVALUE MODE",
         Value::list(vec![Value::Boolean(false)]),
     );
-    // Values are compared by value (Warp 10 compares the boxed objects by reference).
+    // Warp 10 compares boxed values by identity: uncached longs, doubles, and distinct strings
+    // remain separate modes.
     assert_top(
-        "NEWGTS 1 NaN NaN NaN 1.5 ADDVALUE 2 NaN NaN NaN 1.5 ADDVALUE 3 NaN NaN NaN 2.5 ADDVALUE MODE",
-        doubles(&[1.5]),
+        "NEWGTS 1 NaN NaN NaN 1.5 ADDVALUE 2 NaN NaN NaN 1.5 ADDVALUE 3 NaN NaN NaN \
+         2.5 ADDVALUE MODE",
+        doubles(&[1.5, 1.5, 2.5]),
     );
     assert_top(
-        "NEWGTS 1 NaN NaN NaN 'a' ADDVALUE 2 NaN NaN NaN 'a' ADDVALUE 3 NaN NaN NaN 'b' ADDVALUE MODE",
+        "NEWGTS 1 NaN NaN NaN 'a' ADDVALUE 2 NaN NaN NaN 'a' ADDVALUE \
+         3 NaN NaN NaN 'b' ADDVALUE MODE",
+        strings(&["a", "a", "b"]),
+    );
+    assert_top(
+        "NEWGTS 1 NaN NaN NaN -128 ADDVALUE 2 NaN NaN NaN -128 ADDVALUE \
+         3 NaN NaN NaN 127 ADDVALUE 4 NaN NaN NaN 127 ADDVALUE MODE",
+        longs(&[-128, 127]),
+    );
+    assert_top(
+        "NEWGTS 1 NaN NaN NaN -129 ADDVALUE 2 NaN NaN NaN -129 ADDVALUE \
+         3 NaN NaN NaN 128 ADDVALUE 4 NaN NaN NaN 128 ADDVALUE MODE",
+        longs(&[-129, -129, 128, 128]),
+    );
+    // Values loaded from one symbol retain the same string instance.
+    assert_top(
+        "'a' 'same' STORE NEWGTS 1 NaN NaN NaN $same ADDVALUE \
+         2 NaN NaN NaN $same ADDVALUE 3 NaN NaN NaN 'b' ADDVALUE MODE",
         strings(&["a"]),
     );
     // The series is value-sorted in place.

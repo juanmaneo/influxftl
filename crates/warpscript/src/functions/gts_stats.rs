@@ -331,6 +331,19 @@ fn kurtosis(stack: &mut Stack) -> Result<()> {
 // MODE, VALUESPLIT, VALUEHISTOGRAM
 // -----------------------------------------------------------------------------------------
 
+/// Whether Warp 10 would compare these boxed `GTS` values as the same object in `MODE`.
+/// Java caches boxed `LONG`s only in -128..=127 and uses singleton `BOOLEAN` objects.
+fn same_mode_object(previous_value: &Value, current_value: &Value) -> bool {
+    match (previous_value, current_value) {
+        (Value::Long(previous), Value::Long(current)) => {
+            (-128_i64..=127).contains(previous) && previous == current
+        }
+        (Value::Boolean(previous), Value::Boolean(current)) => previous == current,
+        (Value::String(_), Value::String(_)) => previous_value.same_object(current_value),
+        _ => false,
+    }
+}
+
 /// `MODE`: the most frequent values of a Geo Time Series (value-sorted in place), as a list.
 fn mode(stack: &mut Stack) -> Result<()> {
     gts_or_list(stack, "MODE", |gts| {
@@ -356,7 +369,7 @@ fn mode(stack: &mut Stack) -> Result<()> {
         for i in 0..n {
             let value = gts.value_at(i);
             match &last_value {
-                Some(last) if *last != value => {
+                Some(last) if !same_mode_object(last, &value) => {
                     record(last.clone(), count, &mut modes);
                     count = 1;
                     last_value = Some(value);
