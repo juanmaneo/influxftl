@@ -108,6 +108,8 @@ enum Kind<'a> {
     Name(&'a str),
     /// `NULL`: the corresponding value is not stored anywhere.
     Null,
+    /// A pushed null value, which must keep the list literal intact.
+    PushedNull,
 }
 
 /// An element of a `[ … ] STORE` list literal and the statement pushing it.
@@ -190,8 +192,8 @@ fn list_literal(before: &[Statement]) -> Result<(&Statement, Vec<Element<'_>>)> 
             }
             Statement::Push(Value::Long(register)) => Kind::Register(register_number(*register)),
             Statement::Push(Value::String(name)) => Kind::Name(name.as_ref()),
-            Statement::Push(Value::Null)
-            | Statement::Call(Callable::Native { name: "NULL", .. }) => Kind::Null,
+            Statement::Push(Value::Null) => Kind::PushedNull,
+            Statement::Call(Callable::Native { name: "NULL", .. }) => Kind::Null,
             _ => return Err(unable()),
         };
         elements.push(Element { kind, statement });
@@ -341,18 +343,19 @@ enum Target {
     Register(i64),
     /// `NULL`: nothing.
     Nothing,
-    /// A variable without a register.
-    Variable,
+    /// A variable without a register, or a pushed null value, keeps the list form.
+    KeepList,
 }
 
 fn target(kind: Kind<'_>, varregs: &HashMap<&str, i64>) -> Target {
     match kind {
         Kind::Register(register) => Target::Register(register),
         Kind::Null => Target::Nothing,
+        Kind::PushedNull => Target::KeepList,
         Kind::Name(name) => varregs
             .get(name)
             .copied()
-            .map_or(Target::Variable, Target::Register),
+            .map_or(Target::KeepList, Target::Register),
     }
 }
 
@@ -404,12 +407,15 @@ fn emit(arena: &[Vec<Op<'_>>], slot: usize, varregs: &HashMap<&str, i64>) -> Vec
                     .iter()
                     .map(|element| target(element.kind, varregs))
                     .collect();
-                if targets.iter().any(|t| matches!(t, Target::Variable)) {
-                    // Some variable keeps its name: the list is rebuilt with the assigned
-                    // names replaced by their register.
+                if targets
+                    .iter()
+                    .any(|entry| matches!(entry, Target::KeepList))
+                {
+                    // A pushed null or unassigned variable keeps the list; assigned names are
+                    // replaced by their register.
                     out.push((*mark).clone());
-                    for (element, target) in elements.iter().zip(&targets) {
-                        out.push(match (element.kind, target) {
+                    for (element, destination) in elements.iter().zip(&targets) {
+                        out.push(match (element.kind, destination) {
                             (Kind::Name(_), Target::Register(register)) => {
                                 Statement::Push(Value::Long(*register))
                             }

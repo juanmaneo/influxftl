@@ -107,9 +107,14 @@ fn store_on_list_literals() {
         "<% 1 2 MARK 300 1 ] STORE %> [ ] ASREGS SNAPSHOT",
         "<% 1 2 POPR1 300 STORE %> ",
     );
-    // A `null` pushed as a value (`->MACRO`) counts as `NULL`.
+    // A `null` pushed as a value (`->MACRO`) keeps the list form, as Warp 10 does.
     assert_top(
         "[ '[' FUNCREF NULL ']' FUNCREF 'STORE' FUNCREF ] ->MACRO [ ] ASREGS SNAPSHOT",
+        "<% [ NULL ] STORE %> ",
+    );
+    // The `NULL` function remains an optimizable target.
+    assert_top(
+        "[ '[' FUNCREF 'NULL' FUNCREF ']' FUNCREF 'STORE' FUNCREF ] ->MACRO [ ] ASREGS SNAPSHOT",
         "<% DROP %> ",
     );
 }

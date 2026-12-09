@@ -549,9 +549,6 @@ differences:
 - **`] STORE` without an opening mark** fails with `ASREGS was unable to convert variables to
   registers.`; Warp 10 either leaves it alone or dies with an internal
   `ArrayIndexOutOfBoundsException`, depending on the elements.
-- **A `null` value pushed by a list literal** (only possible through `->MACRO`) is treated
-  like the `NULL` function, i.e. the corresponding value is `DROP`ped; Warp 10 keeps such a
-  list as a `[ … ] STORE`.
 
 ## 18. Geo Time Series
 
