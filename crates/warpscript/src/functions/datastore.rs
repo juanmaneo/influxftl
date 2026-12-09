@@ -582,17 +582,22 @@ fn find_map_parameters(name: &str, map: &Params, multiple_selectors: bool) -> Re
     })
 }
 
+/// Apply the requested metadata page for `FIND`, `FINDSETS` and `FINDSTATS`.
+fn find_page(metadata: Vec<Metadata>, params: &FindParams) -> Vec<Metadata> {
+    metadata
+        .into_iter()
+        .skip(length(params.skip))
+        .take(length(params.count))
+        .collect()
+}
+
 /// `FIND` and `FINDSETS`: the series that a selector selects, as empty Geo Time Series or (for
 /// `FINDSETS`) the sets of their classes, of the values of their labels and of their
 /// attributes.
 fn find(stack: &mut Stack, name: &str, elements: bool) -> Result<()> {
     let params = find_arguments(stack, name, "3 or 4", true)?;
-    let metadata = datastore(stack, name)?.find(&params.selectors)?;
-    let metadata: Vec<Metadata> = metadata
-        .into_iter()
-        .skip(params.skip.max(0) as usize)
-        .take(params.count.max(0) as usize)
-        .collect();
+    let all_metadata = datastore(stack, name)?.find(&params.selectors)?;
+    let metadata = find_page(all_metadata, &params);
     if !elements {
         stack.push(Value::list(
             metadata
@@ -806,7 +811,8 @@ fn metaset(stack: &mut Stack) -> Result<()> {
 fn findstats(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "FINDSTATS";
     let params = find_arguments(stack, NAME, "3", false)?;
-    let metadata = datastore(stack, NAME)?.find(&params.selectors)?;
+    let all_metadata = datastore(stack, NAME)?.find(&params.selectors)?;
+    let metadata = find_page(all_metadata, &params);
     let mut classes = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut values = BTreeSet::new();
