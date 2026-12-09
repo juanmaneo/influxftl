@@ -8,8 +8,13 @@
 
 use std::rc::Rc;
 
+use geo::algorithm::bool_ops::unary_union;
 use geo::algorithm::buffer::{Buffer, BufferStyle, LineCap, LineJoin};
-use geo::{Coord as GeoCoord, Geometry as GeoGeometry, LineString, Point, Polygon as GeoPolygon};
+use geo::algorithm::orient::{Direction, Orient};
+use geo::{
+    Coord as GeoCoord, Geometry as GeoGeometry, LineString, MultiPolygon as GeoMultiPolygon, Point,
+    Polygon as GeoPolygon,
+};
 use indexmap::IndexMap;
 
 use super::Entry;
@@ -344,6 +349,231 @@ fn has_lineal_component(geometry: &Geometry) -> bool {
     }
 }
 
+fn buffer_piece(first: GeoCoord<f64>, mut following: Vec<GeoCoord<f64>>) -> GeoPolygon<f64> {
+    let mut coordinates = Vec::with_capacity(following.len().saturating_add(2));
+    coordinates.push(first);
+    coordinates.append(&mut following);
+    coordinates.push(first);
+    GeoPolygon::new(LineString::new(coordinates), Vec::new())
+}
+
+fn offset_point(point: GeoCoord<f64>, direction: GeoCoord<f64>, distance: f64) -> GeoCoord<f64> {
+    GeoCoord {
+        x: point.x - direction.y * distance,
+        y: point.y + direction.x * distance,
+    }
+}
+
+fn single_sided_join_piece(
+    vertex: GeoCoord<f64>,
+    incoming: GeoCoord<f64>,
+    outgoing: GeoCoord<f64>,
+    config: BufferConfig,
+    segments: i32,
+) -> Option<GeoPolygon<f64>> {
+    let turn = incoming.x * outgoing.y - incoming.y * outgoing.x;
+    let outside = (turn > 0.0 && config.distance < 0.0) || (turn < 0.0 && config.distance > 0.0);
+    if !outside {
+        return None;
+    }
+
+    let start = offset_point(vertex, incoming, config.distance);
+    let end = offset_point(vertex, outgoing, config.distance);
+    match config.join {
+        Join::Bevel => Some(buffer_piece(vertex, vec![start, end])),
+        Join::Round => {
+            let dot = incoming.x * outgoing.x + incoming.y * outgoing.y;
+            let sweep_angle = turn.atan2(dot);
+            // The sweep is at most pi and `segments` is an i32, so the ceiling fits in u32.
+            let step_count = (((sweep_angle.abs() / std::f64::consts::FRAC_PI_2)
+                * f64::from(segments.max(1)))
+            .ceil() as u32)
+                .max(1);
+            let start_angle = (start.y - vertex.y).atan2(start.x - vertex.x);
+            let mut coordinates = Vec::new();
+            coordinates.push(start);
+            for step in 1..step_count {
+                let fraction = f64::from(step) / f64::from(step_count);
+                let sample_angle = start_angle + sweep_angle * fraction;
+                let radius = config.distance.abs();
+                coordinates.push(GeoCoord {
+                    x: vertex.x + radius * sample_angle.cos(),
+                    y: vertex.y + radius * sample_angle.sin(),
+                });
+            }
+            coordinates.push(end);
+            Some(buffer_piece(vertex, coordinates))
+        }
+        Join::Mitre => {
+            let side = config.distance.signum();
+            let first_normal = GeoCoord {
+                x: -incoming.y * side,
+                y: incoming.x * side,
+            };
+            let second_normal = GeoCoord {
+                x: -outgoing.y * side,
+                y: outgoing.x * side,
+            };
+            let bisector_sum = GeoCoord {
+                x: first_normal.x + second_normal.x,
+                y: first_normal.y + second_normal.y,
+            };
+            let bisector_length = bisector_sum.x.hypot(bisector_sum.y);
+            let unit_bisector = GeoCoord {
+                x: bisector_sum.x / bisector_length,
+                y: bisector_sum.y / bisector_length,
+            };
+            let first_alignment = incoming.x * unit_bisector.x + incoming.y * unit_bisector.y;
+            let second_alignment = outgoing.x * unit_bisector.x + outgoing.y * unit_bisector.y;
+            let mitre_ratio = 1.0 / first_alignment.abs();
+            if mitre_ratio > config.mitre_limit {
+                let clip_distance = config.mitre_limit * config.distance.abs();
+                let start_projection =
+                    (start.x - vertex.x) * unit_bisector.x + (start.y - vertex.y) * unit_bisector.y;
+                let end_projection =
+                    (end.x - vertex.x) * unit_bisector.x + (end.y - vertex.y) * unit_bisector.y;
+                let start_clip_distance = (clip_distance - start_projection) / first_alignment;
+                let end_clip_distance = (clip_distance - end_projection) / second_alignment;
+                let start_clip = GeoCoord {
+                    x: start.x + incoming.x * start_clip_distance,
+                    y: start.y + incoming.y * start_clip_distance,
+                };
+                let end_clip = GeoCoord {
+                    x: end.x + outgoing.x * end_clip_distance,
+                    y: end.y + outgoing.y * end_clip_distance,
+                };
+                Some(buffer_piece(vertex, vec![start, start_clip, end_clip, end]))
+            } else {
+                let mitre_distance = config.distance.abs() * mitre_ratio;
+                let mitre = GeoCoord {
+                    x: vertex.x + unit_bisector.x * mitre_distance,
+                    y: vertex.y + unit_bisector.y * mitre_distance,
+                };
+                Some(buffer_piece(vertex, vec![start, mitre, end]))
+            }
+        }
+    }
+}
+
+fn single_sided_line_pieces(
+    coordinates: &[GeoCoord<f64>],
+    config: BufferConfig,
+    segments: i32,
+) -> Vec<GeoPolygon<f64>> {
+    if coordinates.len() < 2 || config.distance == 0.0 {
+        return Vec::new();
+    }
+
+    let mut points = Vec::with_capacity(coordinates.len());
+    for point in coordinates {
+        if points.last() != Some(point) {
+            points.push(*point);
+        }
+    }
+    if points.len() < 2 {
+        return Vec::new();
+    }
+
+    let edge_count = points.len() - 1;
+    let closed = points
+        .first()
+        .zip(points.last())
+        .is_some_and(|(first, last)| first == last);
+    let vertex_count = if closed { edge_count } else { points.len() };
+    let mut directions = Vec::with_capacity(edge_count);
+    for (start, end) in points.iter().zip(points.iter().skip(1)) {
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let length = dx.hypot(dy);
+        directions.push(GeoCoord {
+            x: dx / length,
+            y: dy / length,
+        });
+    }
+
+    let mut pieces = Vec::new();
+    for ((start, end), direction) in points
+        .iter()
+        .zip(points.iter().skip(1))
+        .zip(directions.iter().copied())
+    {
+        let offset_start = offset_point(*start, direction, config.distance);
+        let offset_end = offset_point(*end, direction, config.distance);
+        pieces.push(buffer_piece(*start, vec![offset_start, offset_end, *end]));
+    }
+
+    if closed {
+        for ((vertex, incoming), outgoing) in points
+            .iter()
+            .take(vertex_count)
+            .zip(directions.iter().cycle().skip(vertex_count - 1))
+            .zip(directions.iter().cycle())
+        {
+            if let Some(piece) =
+                single_sided_join_piece(*vertex, *incoming, *outgoing, config, segments)
+            {
+                pieces.push(piece);
+            }
+        }
+    } else {
+        for ((vertex, incoming), outgoing) in points
+            .iter()
+            .skip(1)
+            .zip(directions.iter())
+            .zip(directions.iter().skip(1))
+        {
+            if let Some(piece) =
+                single_sided_join_piece(*vertex, *incoming, *outgoing, config, segments)
+            {
+                pieces.push(piece);
+            }
+        }
+    }
+    pieces
+}
+
+fn collect_single_sided_buffer_pieces(
+    geometry: &Geometry,
+    config: BufferConfig,
+    segments: i32,
+    style: &BufferStyle<f64>,
+    pieces: &mut Vec<GeoPolygon<f64>>,
+) {
+    match geometry {
+        Geometry::Collection(elements) => {
+            for element in elements {
+                collect_single_sided_buffer_pieces(element, config, segments, style, pieces);
+            }
+        }
+        _ => match to_geo_geometry(geometry) {
+            GeoGeometry::LineString(line) => {
+                pieces.extend(single_sided_line_pieces(&line.0, config, segments));
+            }
+            GeoGeometry::MultiLineString(lines) => {
+                for line in lines {
+                    pieces.extend(single_sided_line_pieces(&line.0, config, segments));
+                }
+            }
+            other => pieces.extend(other.buffer_with_style(style.clone()).0),
+        },
+    }
+}
+
+fn single_sided_buffer(
+    geometry: &Geometry,
+    config: BufferConfig,
+    segments: i32,
+    style: &BufferStyle<f64>,
+) -> GeoMultiPolygon<f64> {
+    let mut pieces = Vec::new();
+    collect_single_sided_buffer_pieces(geometry, config, segments, style, &mut pieces);
+    let oriented_pieces: Vec<_> = pieces
+        .into_iter()
+        .map(|polygon| polygon.orient(Direction::Default))
+        .collect();
+    unary_union(&oriented_pieces)
+}
+
 /// `GEO.BUFFER`: buffer the input geometry or save a buffer configuration on the stack.
 fn geobuffer(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "GEO.BUFFER";
@@ -431,12 +661,6 @@ fn geobuffer(stack: &mut Stack) -> Result<()> {
         stack.push(format.write(&empty)?);
         return Ok(());
     }
-    if config.single_sided && has_lineal_component(&geometry) {
-        return Err(fail(
-            NAME,
-            "single-sided line buffering is not supported by this geometry backend.",
-        ));
-    }
     // JTS treats non-positive quadrant segment counts as its default (8).
     let segments = if config.segments <= 0 {
         8
@@ -454,11 +678,14 @@ fn geobuffer(stack: &mut Stack) -> Result<()> {
         Join::Bevel => LineJoin::Bevel,
         Join::Mitre => LineJoin::Miter(config.mitre_limit),
     };
-    let buffered = to_geo_geometry(&geometry).buffer_with_style(
-        BufferStyle::new(config.distance)
-            .line_cap(cap)
-            .line_join(join),
-    );
+    let style = BufferStyle::new(config.distance)
+        .line_cap(cap)
+        .line_join(join);
+    let buffered = if config.single_sided && has_lineal_component(&geometry) {
+        single_sided_buffer(&geometry, config, segments, &style)
+    } else {
+        to_geo_geometry(&geometry).buffer_with_style(style)
+    };
     let polygons: Vec<_> = buffered
         .0
         .into_iter()

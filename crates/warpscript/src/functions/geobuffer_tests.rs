@@ -105,6 +105,10 @@ fn matches_oracle_option_parsing_and_geometry_types() {
     );
     assert_fails("{ 'dist' 'far' } GEO.BUFFER", "For input string: \"far\"");
     assert_fails(
+        "{ 'segments' 'many' } GEO.BUFFER",
+        "For input string: \"many\"",
+    );
+    assert_fails(
         "{ 'wkt' 'POINT (0 0)' 'wkb' 'bad' } GEO.BUFFER",
         "only one of 'wkb', 'wkt', 'geojson', 'gml' or 'kml' can be specified.",
     );
@@ -135,8 +139,8 @@ fn matches_oracle_option_parsing_and_geometry_types() {
     };
     assert!(point.starts_with("POLYGON ("));
 
-    assert_fails(
-        "{ 'wkt' 'LINESTRING (0 0, 1 0)' 'singlesided' true } GEO.BUFFER",
-        "single-sided line buffering is not supported",
-    );
+    assert!(matches!(
+        top("{ 'wkt' 'LINESTRING (0 0, 1 0)' 'singlesided' true } GEO.BUFFER"),
+        Value::String(text) if text.starts_with("POLYGON (")
+    ));
 }

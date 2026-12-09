@@ -1242,11 +1242,13 @@ segments fall back to the default of 8; unknown `cap` and `join` names fall back
 `singlesided` is enabled only by the Boolean `true`. Zero and negative distances produce an empty
 polygon for a point. Deferred configurations are stored in the `geo.buffer` stack attribute.
 
-Buffering uses the Rust `geo` crate rather than Warp 10's JTS. The resulting topology, coordinate
-ordering and floating-point values can differ even when the shapes are equivalent. The current
-backend cannot perform single-sided line buffers, so `singlesided: true` on lineal geometry is
-reported as unsupported; Warp 10 supports it. Non-lineal inputs ignore that option. Option parsing
-and output types are oracle-checked, but exact output-coordinate parity is not claimed.
+Buffering uses the Rust `geo` crate rather than Warp 10's JTS. Single-sided lineal buffers are
+built from flat-ended segment strips with the configured outside joins, then polygon-unioned with
+`geo`; in a geometry collection, lineal members use this path and non-lineal members use the
+ordinary buffer path. As in Warp 10, positive distances select the directed line's left side,
+negative distances its right, and the line cap option does not affect single-sided ends. The
+resulting topology, coordinate ordering and floating-point values can still differ from JTS even
+when the shapes are equivalent. Exact output-coordinate parity is not claimed.
 
 `GEO.WKT`, `GEO.WKB`, `GEO.JSON`, `GEO.GML`, `GEO.KML` (and their `.UNIFORM` forms), `->WKT`,
 `->WKB`, `->GEOJSON`, `->GML` and `->KML` follow Warp 10 3.5.0: the oracle tables in `functions/geoimport_tables_tests.rs` are its answers

@@ -76,10 +76,13 @@ fn geo_buffer_buffers_a_polygon() {
 }
 
 #[test]
-fn geo_buffer_rejects_single_sided_collection_with_line() {
-    assert_fails(
-        "{ 'wkt' 'GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (2 0, 3 0))' 'singlesided' true } GEO.BUFFER",
-        "single-sided line buffering is not supported",
+fn geo_buffer_buffers_single_sided_collection_with_line() {
+    assert!(
+        matches!(
+            top("{ 'wkt' 'GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (2 0, 3 0))' 'singlesided' true } GEO.BUFFER"),
+            Value::String(text) if text.starts_with("MULTIPOLYGON (")
+        ),
+        "a mixed collection should buffer both its point and its line"
     );
 }
 
