@@ -177,6 +177,7 @@ fn binary_double_functions() {
     assert_top("1 2 MIN", 1);
     assert_top("3 -0.0 COPYSIGN", -3.0);
     assert_top("3 4 HYPOT", 5.0);
+    assert_top("1 3 HYPOT", 3.1622776601683795);
     assert_top("5 3 IEEEREMAINDER", -1.0);
     assert_top("5.5 2 IEEEREMAINDER", -0.5);
     assert_top("1.0 2.0 NEXTAFTER", 1.0000000000000002);

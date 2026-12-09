@@ -216,7 +216,7 @@ binary_functions! {
     max => "MAX", Binary::Both(i64::max, jmath::max), true;
     min => "MIN", Binary::Both(i64::min, jmath::min), true;
     copysign => "COPYSIGN", Binary::Double(f64::copysign), false;
-    hypot => "HYPOT", Binary::Double(f64::hypot), false;
+    hypot => "HYPOT", Binary::Double(jmath::hypot), false;
     ieeeremainder => "IEEEREMAINDER", Binary::Double(jmath::ieee_remainder), false;
     nextafter => "NEXTAFTER", Binary::Double(jmath::next_after), false;
     atan2 => "ATAN2", Binary::Double(jmath::atan2), false;

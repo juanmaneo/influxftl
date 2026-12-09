@@ -1,7 +1,7 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 //
-// `asin`, `acos`, `atan`, `atan2` and `ieee_remainder` follow the algorithms of fdlibm's
-// e_asin.c, e_acos.c, s_atan.c, e_atan2.c and e_remainder.c:
+// `asin`, `acos`, `atan`, `atan2`, `hypot` and `ieee_remainder` follow the algorithms of fdlibm's
+// e_asin.c, e_acos.c, s_atan.c, e_atan2.c, e_hypot.c and e_remainder.c:
 //   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //   Developed at SunSoft, a Sun Microsystems, Inc. business.
 //   Permission to use, copy, modify, and distribute this software is freely granted,
@@ -551,6 +551,97 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         1 => -angle,
         2 => PI - (angle - PI_LO),
         _ => (angle - PI_LO) - PI,
+    }
+}
+
+/// Return the high word of `value` replaced by `high_word`, preserving its low word.
+fn with_high_word(value: f64, high_word: i32) -> f64 {
+    f64::from_bits((value.to_bits() & 0x0000_0000_ffff_ffff) | ((high_word as u64) << 32))
+}
+
+/// `StrictMath.hypot` (fdlibm `__ieee754_hypot`), preserving OpenJDK raw-bit results.
+pub fn hypot(x: f64, y: f64) -> f64 {
+    let x_bits = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let y_bits = y.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let x_high = (x_bits >> 32) as i32;
+    let y_high = (y_bits >> 32) as i32;
+    let (mut a, mut b, mut ha, mut hb) = if y_high > x_high {
+        (
+            f64::from_bits(y_bits),
+            f64::from_bits(x_bits),
+            y_high,
+            x_high,
+        )
+    } else {
+        (
+            f64::from_bits(x_bits),
+            f64::from_bits(y_bits),
+            x_high,
+            y_high,
+        )
+    };
+
+    if ha - hb > 0x03c0_0000 {
+        return a + b;
+    }
+
+    let mut scale_exponent = 0;
+    if ha > 0x5f30_0000 {
+        if ha >= 0x7ff0_0000 {
+            let mut result = a + b;
+            if ha == 0x7ff0_0000 && a.to_bits() as u32 == 0 {
+                result = a;
+            }
+            if hb == 0x7ff0_0000 && b.to_bits() as u32 == 0 {
+                result = b;
+            }
+            return result;
+        }
+
+        ha -= 0x2580_0000;
+        hb -= 0x2580_0000;
+        scale_exponent += 600;
+        a = with_high_word(a, ha);
+        b = with_high_word(b, hb);
+    }
+
+    if hb < 0x20b0_0000 {
+        if hb <= 0x000f_ffff {
+            if hb == 0 && b.to_bits() as u32 == 0 {
+                return a;
+            }
+            let scale = f64::from_bits(0x7fd0_0000_0000_0000);
+            b *= scale;
+            a *= scale;
+            scale_exponent -= 1022;
+        } else {
+            ha += 0x2580_0000;
+            hb += 0x2580_0000;
+            scale_exponent -= 600;
+            a = with_high_word(a, ha);
+            b = with_high_word(b, hb);
+        }
+    }
+
+    let difference = a - b;
+    let result = if difference > b {
+        let high = with_high_word(0.0, ha);
+        let low = a - high;
+        (high * high - (b * -b - low * (a + high))).sqrt()
+    } else {
+        a += a;
+        let y_high = with_high_word(0.0, hb);
+        let y_low = b - y_high;
+        let high = with_high_word(0.0, ha + 0x0010_0000);
+        let low = a - high;
+        (high * y_high - (difference * -difference - (high * y_low + low * b))).sqrt()
+    };
+
+    if scale_exponent == 0 {
+        result
+    } else {
+        let scale = f64::from_bits(((scale_exponent + 1023) as u64) << 52);
+        scale * result
     }
 }
 
