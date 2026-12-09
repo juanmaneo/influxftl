@@ -221,6 +221,14 @@ fn fetch() {
             Err(r"FETCH Missing 'token' parameter"),
         ),
         (
+            r"{ 'token' 42 'selector' 'cpu{}' 'end' 3 'count' 2 } FETCH",
+            Err(r"FETCH Token must be a string."),
+        ),
+        (
+            r"[ 42 'cpu' { } 3 5 ] FETCH",
+            Err(r"FETCH Token must be a string."),
+        ),
+        (
             r"{ 'token' 'tok' 'end' 3 'count' 2 } FETCH",
             Err(
                 r"FETCH Missing 'metaset', 'gts', 'selector', 'selectors' or 'class' and 'labels' parameters.",

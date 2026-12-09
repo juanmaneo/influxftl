@@ -254,6 +254,9 @@ fn fetch_params(name: &str, map: &mut Params, metaset: Option<&MetaSet>) -> Resu
     if !has(map, "token") {
         return Err(fail(name, "Missing 'token' parameter"));
     }
+    if !matches!(get(map, "token"), Some(Value::String(_))) {
+        return Err(fail(name, "Token must be a string."));
+    }
     let selectors = if let Some(metaset) = metaset {
         if has(map, "boundary.pre") || has(map, "boundary.post") {
             return Err(fail(
