@@ -124,7 +124,7 @@ INFLUXFTL_CONFIG='{"warp.aes.securescripts":"hex:<32, 48 or 64 hex digits>"}'
 - **Tokens are not checked.** Datastore functions accept any string as a token and ignore it, so there is no per-token access control. Only `CAPADD` and the `X-Warp10-Capabilities` header look tokens up, in `INFLUXFTL_CAPADD_TOKENS`.
 - **Capabilities are grants, not authentication.** `INFLUXFTL_CAPABILITIES` applies to every script that the process runs.
 - **InfluxDB 3 over plain HTTP.** The client refuses `https://` rather than downgrading it. Use a trusted network or a TLS-terminating proxy, because `INFLUXDB3_AUTH_TOKEN` travels on that connection.
-- **Request headers.** `X-Warp10-Expose-Headers: <symbol>` puts the request headers into that symbol. `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Warp10-Capabilities` are never exposed.
+- **Request headers.** `X-Warp10-ExposeHeaders: <symbol>` puts the request headers into that symbol. The older `X-Warp10-Expose-Headers` spelling also works. `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Warp10-Capabilities` are never exposed.
 - **Secrets.** Keep tokens and keys out of source control and command lines. Inject them through the environment or a secret manager.
 
 ## 5. Quality gates

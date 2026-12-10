@@ -189,7 +189,10 @@ fn read_request_head(reader: &mut dyn BufRead) -> Result<RequestHead, ReadFailur
             content_encoding = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("x-warp10-capabilities") && capabilities.is_none() {
             capabilities = Some(value.to_owned());
-        } else if name.eq_ignore_ascii_case("x-warp10-expose-headers") && expose_headers.is_none() {
+        } else if (name.eq_ignore_ascii_case("x-warp10-exposeheaders")
+            || name.eq_ignore_ascii_case("x-warp10-expose-headers"))
+            && expose_headers.is_none()
+        {
             expose_headers = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.eq_ignore_ascii_case("chunked")

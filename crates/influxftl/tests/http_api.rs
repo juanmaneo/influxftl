@@ -76,6 +76,24 @@ fn check_matches_warp10_for_methods_queries_and_preflight() -> Result<(), Box<dy
 }
 
 #[test]
+fn exec_accepts_warp10_exposeheaders_and_the_existing_alias() -> Result<(), Box<dyn Error>> {
+    let script = "$requestHeaders 'X-Test' GET";
+    for header in ["X-Warp10-ExposeHeaders", "x-warp10-expose-headers"] {
+        let request = format!(
+            "POST /api/v0/exec HTTP/1.1\r\nHost: x\r\n{header}: requestHeaders\r\nX-Test: one\r\nContent-Length: {}\r\n\r\n{script}",
+            script.len()
+        );
+        let response = exchange(request.as_bytes())?;
+        assert_eq!(
+            response_parts(&response)?,
+            ("HTTP/1.1 200 OK", r#"[["one"]]"#),
+            "{header} should expose the request headers"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exec_path_parameters_decode_before_the_script_and_ignore_the_query() -> Result<(), Box<dyn Error>>
 {
     let request = post(
