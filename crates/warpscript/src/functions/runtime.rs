@@ -147,17 +147,25 @@ pub(super) fn register_of_name(name: &str, prefix: &str) -> Option<i64> {
     })
 }
 
-/// `SYMBOLS`: the names of the symbols currently defined.
-fn symbols(stack: &mut Stack) -> Result<()> {
+/// The current symbols, in Java `HashMap` iteration order for their string keys.
+fn symbols_in_java_order(stack: &Stack) -> Vec<(String, Value)> {
     let mut ordered = HashOrderMap::new().with_order(java_value_order);
-    for name in stack.symbols().keys() {
+    for (name, value) in stack.symbols() {
         let key = Value::from(name.as_str());
-        ordered.put(hash_code(&key), key, ());
+        ordered.put(hash_code(&key), key, value.clone());
     }
-    let names = ordered
+    ordered
         .into_entries()
         .into_iter()
-        .map(|(_, name, ())| name)
+        .map(|(_, key, value)| (key.to_string(), value))
+        .collect()
+}
+
+/// `SYMBOLS`: the names of the symbols currently defined.
+fn symbols(stack: &mut Stack) -> Result<()> {
+    let names = symbols_in_java_order(stack)
+        .into_iter()
+        .map(|(name, _)| Value::from(name))
         .collect();
     stack.push(Value::list(names));
     Ok(())
@@ -1127,11 +1135,7 @@ fn snapshot_impl(stack: &mut Stack, name: &str, flags: SnapshotFlags) -> Result<
         level -= 1;
     }
     if flags.symbols {
-        let symbols: Vec<(String, Value)> = stack
-            .symbols()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let symbols = symbols_in_java_order(stack);
         for (symbol, value) in &symbols {
             add_element(&mut out, value, flags.readable)?;
             crate::snapshot::string_element(&mut out, symbol, flags.readable);

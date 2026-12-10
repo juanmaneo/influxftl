@@ -1072,6 +1072,10 @@ fn snapshot_all_includes_symbols_and_registers() {
         )],
     );
     assert_stack(
+        "1 'b' STORE 2 'a' STORE SNAPSHOTALL",
+        &[Value::from("2 'a' STORE 1 'b' STORE CLEARREGS ")],
+    );
+    assert_stack(
         "5 SNAPSHOTCOPYALL",
         &[Value::Long(5), Value::from("5 CLEARREGS ")],
     );
