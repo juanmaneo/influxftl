@@ -59,6 +59,34 @@ fn keys_are_those_of_warp_10() {
 }
 
 #[test]
+fn rsa_key_numbers_accept_jdk_unicode_decimal_digits() {
+    assert_top(
+        "{ 'modulus' '٥3' 'algorithm' 'RSA' 'exponent' '+３' } RSAPUBLIC SNAPSHOT STACKTOLIST ->JSON",
+        r#"["{ 'algorithm' 'RSA' 'exponent' '3' 'modulus' '53' } RSAPUBLIC "]"#,
+    );
+    assert_top(
+        "{ 'modulus' '෫' 'algorithm' 'RSA' 'exponent' '꧳' } RSAPUBLIC SNAPSHOT STACKTOLIST ->JSON",
+        r#"["{ 'algorithm' 'RSA' 'exponent' '3' 'modulus' '5' } RSAPUBLIC "]"#,
+    );
+}
+
+#[test]
+fn rsa_key_numbers_reject_non_decimal_and_supplementary_digits() {
+    assert_fails(
+        "{ 'modulus' '5' 'algorithm' 'RSA' 'exponent' 'é' } RSAPUBLIC STACKTOLIST ->JSON",
+        "For input string: \"é\"",
+    );
+    assert_fails(
+        "{ 'modulus' '5' 'algorithm' 'RSA' 'exponent' '𝟏' } RSAPUBLIC STACKTOLIST ->JSON",
+        "For input string: \"𝟏\"",
+    );
+    assert_fails(
+        "{ 'modulus' '5' 'algorithm' 'RSA' 'exponent' '٣x' } RSAPUBLIC STACKTOLIST ->JSON",
+        "For input string: \"٣x\"",
+    );
+}
+
+#[test]
 fn arguments_are_those_of_warp_10() {
     assert_all_fail(GEN_ERRORS);
     assert_all_fail(ARGS_ERRORS);

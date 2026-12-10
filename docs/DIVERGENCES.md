@@ -1210,10 +1210,6 @@ blocks of an encryption in both directions, and what it says of every argument. 
   (`SHA1WITHRSA/X9.31`) and PSS without a digest (`NONEWITHRSAANDMGF1`, `RAWRSASSA-PSS`,
   `NONEWITHRSASSA-PSS`). SHA-3, Whirlpool, SM3, GOST and the like have no RSA name in Warp 10
   either.
-- **Numbers.** The texts of the maps of keys are read like `new BigInteger(text)` of a JDK 11,
-  the message of a malformed one included (the group of digits it fails on, `For input
-  string: "…"`, with ` under radix N` for a radix that is not 10). The non-ASCII digits Java
-  takes for numbers (Arabic-Indic and others) are not.
 - **Class names.** The `ClassCastException` messages of the oracle (a JDK 8) say `java.lang.…`
   differently from a JDK 11; the wording of a JDK 11 and later is the one given.
 - **Signatures and encryptions.** PSS salts and the 8 bytes of nonce an encryption starts with

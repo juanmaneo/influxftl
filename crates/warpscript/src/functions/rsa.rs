@@ -42,9 +42,50 @@ fn crypto(error: RsaError) -> Error {
     Error::from(CryptoError::from(error))
 }
 
+// `BigInteger(String)` uses `Character.digit(char, 10)`, which accepts BMP decimal digits but not
+// supplementary-plane digits.
+const JAVA_DECIMAL_DIGIT_ZEROES: [u32; 37] = [
+    0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
+    0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
+    0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0,
+    0xff10,
+];
+
+fn java_decimal_digit(character: char) -> Option<char> {
+    let code_point = u32::from(character);
+    for &zero in &JAVA_DECIMAL_DIGIT_ZEROES {
+        if (zero..zero + 10).contains(&code_point) {
+            return char::from_digit(code_point - zero, 10);
+        }
+    }
+    None
+}
+
+fn normalize_java_decimal_digits(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii() {
+            if !character.is_ascii_digit() && !matches!(character, '+' | '-') {
+                return None;
+            }
+            normalized.push(character);
+            continue;
+        }
+        let digit = java_decimal_digit(character)?;
+        normalized.push(digit);
+    }
+    Some(normalized)
+}
+
 /// `new BigInteger(text)`: the number of a text in decimal.
 fn big_integer(text: &str) -> core::result::Result<BigInt, NumberFormatError> {
-    parse_bigint(text, 10)
+    let Some(normalized) = normalize_java_decimal_digits(text) else {
+        return parse_bigint(text, 10);
+    };
+    parse_bigint(&normalized, 10)
 }
 
 /// The map of a key, as `RSAPRIVATE` and `RSAPUBLIC` read it.
