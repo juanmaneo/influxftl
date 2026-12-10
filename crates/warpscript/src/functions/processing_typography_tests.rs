@@ -347,6 +347,7 @@ fn text_measures_answer_widths_and_heights() {
         (r"@G 'Hi%0Athere' PtextWidth", Ok(r"[30.0,null]")),
         (r"@G '中' PtextWidth", Ok(r"[12.0,null]")),
         (r"@G '%01' URLDECODE PtextWidth", Ok(r"[7.0,null]")),
+        (r"@G '😀' PtextWidth", Ok(r"[13.0,null]")),
         (r"@G NULL PtextWidth", Err(r"NullPointerException")),
         (
             r"@G 'Hello' 'x' PtextWidth",

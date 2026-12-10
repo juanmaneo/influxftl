@@ -1584,8 +1584,9 @@ Processing's fonts.
   Noto Serif, `Monospaced` and `DialogInput` select Noto Sans Mono, and any other name selects
   Noto Sans. `PtextWidth` matches Warp for the default font, `Serif` and `Monospaced` on the
   oracle, and for CJK characters (one em).
-- **Emoji.** A character above U+00FF takes one em in the port: an emoji (U+1F600) is 12 pixels
-  at size 12, where Warp gives 13. Other characters outside the tables are not checked.
+- **Unlisted characters.** U+1F600 is modeled at 1.1 em (13 pixels at size 12), matching Warp.
+  Other unlisted characters, except CJK, controls and combining marks, take one em and are not
+  checked.
 - **Fonts.** `PcreateFont` rounds its size half up to a whole pixel. A name that is a URL is
   refused, as no font resolver is set. A font file (`.ttf`, `.otf`) answers `null`, as fonts are
   not loaded from files, and so does a size that rounds to zero or less. The default font of

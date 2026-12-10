@@ -97,6 +97,11 @@ fn a_code_point_outside_the_table_takes_one_em() {
 }
 
 #[test]
+fn grinning_face_uses_the_warp_advance() {
+    assert_eq!(advance(Family::Sans, '\u{1f600}', 12.0), 13.0);
+}
+
+#[test]
 fn a_code_point_of_the_table_with_no_glyph_takes_no_room() {
     assert_eq!(advance(Family::Sans, '\u{7f}', 12.0), 0.0);
     assert_eq!(advance(Family::Serif, '\u{9f}', 12.0), 0.0);

@@ -69,13 +69,18 @@ fn table(family: Family) -> &'static [u16] {
     }
 }
 
-/// The advance of `c` in units of the em. U+0001 is modeled at 0.6 em; other controls and the
-/// combining marks take no room. A character the tables do not hold takes one em.
+/// The advance of `c` in units of the em. U+0001 is modeled at 0.6 em, U+1F600 at 1.1 em;
+/// other controls and the combining marks take no room. A character the tables do not hold takes
+/// one em.
 fn units(family: Family, c: char) -> f64 {
     let code = u32::from(c);
     if c == '\u{1}' {
         // Warp 10 measures U+0001 at 7 px at size 12; 0.6 em rounds to that width.
         return 600.0;
+    }
+    if c == '\u{1f600}' {
+        // Warp 10 measures U+1F600 at 13 px at size 12; 1.1 em rounds to that width.
+        return 1100.0;
     }
     if code < 0x20 || (0x300..=0x36f).contains(&code) {
         return 0.0;
