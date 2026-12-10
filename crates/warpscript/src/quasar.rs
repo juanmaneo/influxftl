@@ -3,9 +3,10 @@
 
 //! Warp 10 3.5.0 Quasar read and write token record codec.
 //!
-//! Decoding verifies the wrapping and keyed checksum, but is **not** token authorization:
-//! it does not check expiration, revocation, policies, access rights, or the TRL. Callers
-//! must apply those checks separately. Treat keys and token strings as secrets, and avoid
+//! Decoding verifies the wrapping and keyed checksum, and rejects a token whose expiry is
+//! strictly before the current time. It is **not** token authorization: it does not check
+//! issuance time, revocation, policies, access rights, or the TRL. Callers must apply those
+//! checks separately. Treat keys and token strings as secrets, and avoid
 //! exposing detailed decoding errors to untrusted clients. This is the legacy Quasar
 //! construction, not a general-purpose AEAD or an independently audited security boundary.
 //!
@@ -16,6 +17,9 @@
 //! bytes after the Thrift struct are ignored. String maps retain wire order; matching another
 //! encoder's exact output requires the same iteration order. Callers should limit token text
 //! size before decoding: the codec does not impose a practical input or allocation limit.
+
+use std::num::TryFromIntError;
+use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use thiserror::Error;
@@ -32,7 +36,7 @@ pub type StringMap = IndexMap<String, String>;
 pub struct ReadToken {
     /// Issuance timestamp.
     pub issuance_timestamp: i64,
-    /// Expiration timestamp; the codec does not enforce it.
+    /// Expiration timestamp, checked against the current time when decoding.
     pub expiry_timestamp: i64,
     /// Optional lookup flag.
     pub lookup: Option<bool>,
@@ -65,7 +69,7 @@ pub struct ReadToken {
 pub struct WriteToken {
     /// Issuance timestamp.
     pub issuance_timestamp: i64,
-    /// Expiration timestamp; the codec does not enforce it.
+    /// Expiration timestamp, checked against the current time when decoding.
     pub expiry_timestamp: i64,
     /// Optional lookup flag.
     pub lookup: Option<bool>,
@@ -105,6 +109,15 @@ pub enum QuasarError {
     /// The token checksum did not match the supplied SipHash key.
     #[error("invalid token checksum")]
     InvalidChecksum,
+    /// The token expiry is strictly before the current time.
+    #[error("token expired")]
+    Expired,
+    /// The system clock is before the Unix epoch.
+    #[error("system clock is before the Unix epoch")]
+    ClockBeforeEpoch(#[source] SystemTimeError),
+    /// The current time in milliseconds does not fit in a signed 64-bit integer.
+    #[error("current time does not fit in a token timestamp")]
+    ClockOutOfRange(#[source] TryFromIntError),
     /// A required Thrift field was missing or had the wrong type.
     #[error("missing required token field: {0}")]
     MissingField(&'static str),
@@ -135,7 +148,7 @@ type Result<T> = std::result::Result<T, QuasarError>;
 
 /// Codec configured with the token AES key and the 16-byte SipHash key.
 ///
-/// The codec authenticates record bytes, not a request or the token's current validity.
+/// The codec authenticates record bytes and checks expiry, but does not authorize requests.
 pub struct QuasarCodec {
     kek: Kek,
     sip_key: (u64, u64),
@@ -230,22 +243,34 @@ impl QuasarCodec {
         Ok(self.wrap(&writer.out))
     }
 
-    /// Decode and integrity-check a read token, without authorizing it.
+    /// Decode and integrity-check a read token, then reject it if expired.
+    ///
+    /// This is not authorization: it does not check issuance, revocation, policies, or rights.
     ///
     /// # Errors
-    /// Returns an error for invalid text, wrapping, checksum, or read-token record.
+    /// Returns an error for invalid text, wrapping, checksum, or read-token record, an
+    /// unavailable or out-of-range system time, or [`QuasarError::Expired`] when expiry
+    /// is strictly before the current time.
     pub fn decode_read(&self, text: &str) -> Result<ReadToken> {
         let data = self.unwrap_payload(text)?;
-        read_token(&data)
+        let token = read_token(&data)?;
+        ensure_unexpired(token.expiry_timestamp, now_millis()?)?;
+        Ok(token)
     }
 
-    /// Decode and integrity-check a write token, without authorizing it.
+    /// Decode and integrity-check a write token, then reject it if expired.
+    ///
+    /// This is not authorization: it does not check issuance, revocation, policies, or rights.
     ///
     /// # Errors
-    /// Returns an error for invalid text, wrapping, checksum, or write-token record.
+    /// Returns an error for invalid text, wrapping, checksum, or write-token record, an
+    /// unavailable or out-of-range system time, or [`QuasarError::Expired`] when expiry
+    /// is strictly before the current time.
     pub fn decode_write(&self, text: &str) -> Result<WriteToken> {
         let data = self.unwrap_payload(text)?;
-        write_token(&data)
+        let token = write_token(&data)?;
+        ensure_unexpired(token.expiry_timestamp, now_millis()?)?;
+        Ok(token)
     }
 
     fn wrap(&self, data: &[u8]) -> String {
@@ -598,6 +623,20 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+}
+
+fn now_millis() -> Result<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(QuasarError::ClockBeforeEpoch)?;
+    i64::try_from(elapsed.as_millis()).map_err(QuasarError::ClockOutOfRange)
+}
+
+fn ensure_unexpired(expiry: i64, now: i64) -> Result<()> {
+    if expiry < now {
+        return Err(QuasarError::Expired);
+    }
+    Ok(())
 }
 
 fn required<T>(value: Option<T>, name: &'static str) -> Result<T> {
