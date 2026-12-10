@@ -426,9 +426,11 @@ these differences:
 - **`REPORT`** produces the revision and runtime sections only (no JVM memory, Sensision
   metrics, extensions or plugins); it still requires the `report` capability.
 - **`FUNCTIONS`** lists the functions in alphabetical order (Warp 10: hash order).
-- **`SYMBOLS`**, **`SNAPSHOTALL`** and the other remaining Java-map enumerations return
-  insertion order instead of hash order. `CAPGET` output maps follow Java `HashMap` iteration
-  order.
+- **`SYMBOLS` after table growth and removal.** The current names are emitted using Java string
+  hashes, but the port rebuilds a fresh table and does not retain the persistent Java symbol
+  table's capacity; after growth followed by `FORGET`, order can still differ. `SNAPSHOTALL` and
+  the other remaining Java-map enumerations return insertion order instead of hash order.
+  `CAPGET` output maps use a fresh Java-order table.
 - **`IMPORT`** reproduces the Warp 10 rule table keyed by alias length: two aliases of the
   same length share one rule (the later namespace replaces the earlier one under the first
   alias), and removing an alias removes the rule of that length.

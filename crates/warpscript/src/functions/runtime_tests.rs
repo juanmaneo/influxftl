@@ -34,6 +34,7 @@ fn symbols_lists_the_symbol_table() {
         strings(&["b"]),
     );
     assert_top("1 'a' STORE NULL 'b' STORE SYMBOLS", strings(&["a", "b"]));
+    assert_top("1 'b' STORE 2 'a' STORE SYMBOLS", strings(&["a", "b"]));
 }
 
 #[test]

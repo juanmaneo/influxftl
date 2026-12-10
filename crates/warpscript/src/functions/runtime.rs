@@ -22,6 +22,8 @@ use crate::encoding::opb64_encode;
 use crate::error::fault::ResourceError;
 use crate::error::stack::StackError;
 use crate::error::{Error, IoFailure, Result};
+use crate::functions::stringformat::{hash_code, java_value_order};
+use crate::hash_order_map::HashOrderMap;
 use crate::macros::{Callable, Macro, StackFunction, Statement};
 use crate::snapshot::add_element;
 use crate::stack::{REVISION, Stack};
@@ -147,10 +149,15 @@ pub(super) fn register_of_name(name: &str, prefix: &str) -> Option<i64> {
 
 /// `SYMBOLS`: the names of the symbols currently defined.
 fn symbols(stack: &mut Stack) -> Result<()> {
-    let names: Vec<Value> = stack
-        .symbols()
-        .keys()
-        .map(|k| Value::from(k.as_str()))
+    let mut ordered = HashOrderMap::new().with_order(java_value_order);
+    for name in stack.symbols().keys() {
+        let key = Value::from(name.as_str());
+        ordered.put(hash_code(&key), key, ());
+    }
+    let names = ordered
+        .into_entries()
+        .into_iter()
+        .map(|(_, name, ())| name)
         .collect();
     stack.push(Value::list(names));
     Ok(())
