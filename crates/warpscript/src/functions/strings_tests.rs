@@ -244,6 +244,10 @@ fn urldecode() {
         assert_fails(script, "URLDecoder: Incomplete trailing escape (%) pattern");
     }
     assert_fails(
+        "'%25😀' URLDECODE",
+        "URLDecoder: Illegal hex characters in escape (%) pattern - not a hexadecimal digit: \"😀\" = 55357",
+    );
+    assert_fails(
         "'%25zz' URLDECODE",
         "URLDecoder: Illegal hex characters in escape (%) pattern - not a hexadecimal digit: \"z\" = 122",
     );

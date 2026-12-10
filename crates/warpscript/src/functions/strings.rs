@@ -307,19 +307,23 @@ fn urldecode(stack: &mut Stack) -> Result<()> {
 }
 
 /// A hexadecimal digit of a `%xx` escape (`HexFormat.fromHexDigit`).
+fn url_hex_error(c: char) -> Error {
+    IllegalArgumentError::EscapeNotHexadecimal {
+        digit: c,
+        code: utf16_lead(c),
+    }
+    .into()
+}
+
 fn url_hex_digit(c: char) -> Result<u8> {
-    c.to_digit(16).map(|d| d as u8).ok_or_else(|| {
-        IllegalArgumentError::EscapeNotHexadecimal {
-            digit: c,
-            code: utf16_lead(c),
-        }
-        .into()
-    })
+    c.to_digit(16)
+        .map(|d| d as u8)
+        .ok_or_else(|| url_hex_error(c))
 }
 
 /// `java.net.URLDecoder.decode(input, "UTF-8")`: `+` becomes a space, each run of `%xx`
 /// escapes is decoded as UTF-8 (malformed bytes become U+FFFD), a `%` without two
-/// following characters is an error.
+/// following UTF-16 units is an error.
 pub(crate) fn url_decode_form(input: &str) -> Result<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -338,6 +342,10 @@ pub(crate) fn url_decode_form(input: &str) -> Result<String> {
                         Some(&['%', hi, lo, ..]) => {
                             bytes.push((url_hex_digit(hi)? << 4) | url_hex_digit(lo)?);
                             i += 3;
+                        }
+                        Some(&['%', hi, ..]) if hi.len_utf16() == 2 => {
+                            // Java sees a supplementary scalar here as two escape units.
+                            return Err(url_hex_error(hi));
                         }
                         Some(['%', ..]) => {
                             return Err(IllegalArgumentError::IncompleteEscape.into());
