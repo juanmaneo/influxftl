@@ -9,7 +9,8 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 - All 2193 Warp 10 function names are registered. Per-function status: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 - Registered does not mean identical. Known differences: [docs/DIVERGENCES.md](docs/DIVERGENCES.md).
 - Not a full network replacement. The HTTP endpoints are `POST /api/v0/exec`, `/api/v0/check` and `GET /health`. There is no `/api/v0/update` or `/api/v0/find`: scripts write with `UPDATE` and read with `FETCH` and `FIND`.
-- Not ported: the Warp 10 storage engine, Datalog, Plasma, the runner service, HFiles, token cryptography, on-disk macro repositories, remote WarpFleet, and Java-only features (`JAVA`, Py4J, class-loader `EXT`), which are absent or refused.
+- Not ported: the Warp 10 storage engine, Datalog, Plasma, the runner service, HFiles, token cryptography (except the library-only `warpscript::quasar` codec, below), on-disk macro repositories, remote WarpFleet, and Java-only features (`JAVA`, Py4J, class-loader `EXT`), which are absent or refused.
+- `warpscript::quasar` is a library-only codec for Warp 10 3.5.0 read and write tokens. It checks integrity, expiry and, through `decode_read_with_trl` and `decode_write_with_trl`, a caller-supplied token revocation list (`TokenRevocationList::parse`). It is not authorization and is not wired into the binary: no TRL file discovery or refresh, no `+app` application revocation (refused with an error), no issuance-based refresh, no policies or access rights.
 
 ## 2. Architecture
 
