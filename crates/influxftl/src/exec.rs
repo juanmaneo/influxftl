@@ -119,7 +119,8 @@ pub fn execute_with_config(
 /// Run a script with the host settings and request capability tokens supplied by the caller.
 ///
 /// Each token is resolved by the host's configured token resolver. Its `.cap:` attributes are
-/// added without overriding capabilities already present on the stack, as with `CAPADD`.
+/// added without overriding earlier per-stack grants, as with `CAPADD`. They take precedence
+/// over host defaults.
 ///
 /// # Errors
 ///

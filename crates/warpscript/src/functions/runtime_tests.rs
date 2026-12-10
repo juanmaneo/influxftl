@@ -422,13 +422,13 @@ fn guard_restores_capabilities_unless_exported() {
     let mut stack = test_stack();
     stack.set_token_resolver(Some(Rc::new(Granting)));
     stack
-        .exec_checked("<% <% 'tok' CAPADD 'x' CAPEXPORT NULL CAPEXPORT %> GUARD %> GUARD")
+        .exec_checked("<% NULL CAPEXPORT <% 'tok' CAPADD 'x' CAPEXPORT %> GUARD %> GUARD")
         .expect("the value should succeed");
     assert_eq!(stack.capability("x"), Some("42"));
     let mut stack = test_stack();
     stack.set_token_resolver(Some(Rc::new(Granting)));
     stack
-        .exec_checked("<% <% 'tok' CAPADD 'x' CAPEXPORT %> GUARD %> GUARD")
+        .exec_checked("<% <% 'tok' CAPADD 'x' CAPEXPORT %> GUARD NULL CAPEXPORT %> GUARD")
         .expect("the value should succeed");
     assert_eq!(stack.capability("x"), None);
     // Nothing is exported when the macro fails.

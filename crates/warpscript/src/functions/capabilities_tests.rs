@@ -53,13 +53,13 @@ fn map_keys(value: Value) -> Vec<String> {
 }
 
 #[test]
-fn capget_maps_follow_java_hashmap_iteration_order() {
+fn capget_maps_follow_reference_iteration_order() {
     let mut stack = granted(&[("z", "3"), ("b", "2"), ("a", "1")]);
     let expected = vec!["a".to_owned(), "b".to_owned(), "z".to_owned()];
     assert_eq!(map_keys(run(&mut stack, "NULL CAPGET")), expected);
     assert_eq!(
         map_keys(run(&mut stack, "[ 'b' 'z' 'a' ] CAPGET")),
-        expected
+        vec!["b", "z", "a"]
     );
 }
 

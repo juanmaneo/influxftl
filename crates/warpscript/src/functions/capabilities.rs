@@ -6,8 +6,8 @@
 //!
 //! Capabilities are `STRING` → `STRING` attributes granted by the token a script runs with;
 //! functions such as `ARGON2` or `MAXOPS` consult them to allow more than the defaults. The
-//! host installs defaults with [`Stack::install_default_capabilities`]; token grants are merged
-//! into the same effective map without overriding existing capabilities.
+//! host installs defaults with [`Stack::install_default_capabilities`]; per-stack token grants
+//! take precedence over defaults without overriding earlier grants.
 
 use super::Entry;
 use super::args::fail;
@@ -46,34 +46,39 @@ fn capget(stack: &mut Stack) -> Result<()> {
     Ok(())
 }
 
-/// `Capabilities.get(stack, names)`: all the capabilities when `names` is empty, otherwise
-/// an entry per `STRING` name whose value is `NULL` when the capability is not granted (unless
-/// no capability at all was granted, like a stack without a `Capabilities` object).
+/// List requests preserve requested-name order; the all-capabilities form begins with the
+/// per-stack hash map's iteration order, followed by remaining defaults in configuration order.
 fn capabilities_map(stack: &Stack, names: &[Value]) -> Value {
-    let granted = stack.capabilities();
-    let mut map = HashOrderMap::new().with_order(java_value_order);
+    let mut result = indexmap::IndexMap::new();
     if names.is_empty() {
-        for (name, value) in granted {
+        let mut granted = HashOrderMap::new().with_order(java_value_order);
+        for (name, value) in stack.capabilities().iter() {
             let key = Value::from(name.as_str());
-            map.put(hash_code(&key), key, Value::from(value.as_str()));
+            granted.put(hash_code(&key), key, Value::from(value.as_str()));
         }
-    } else if !granted.is_empty() {
+        result.extend(
+            granted
+                .into_entries()
+                .into_iter()
+                .map(|(_, key, value)| (key, value)),
+        );
+        for (name, value) in stack.default_capabilities() {
+            result
+                .entry(Value::from(name.as_str()))
+                .or_insert_with(|| Value::from(value.as_str()));
+        }
+    } else {
         for name in names {
             if let Value::String(name) = name {
-                let key = Value::String(name.clone());
-                let value = granted
-                    .get(&**name)
-                    .map_or(Value::Null, |v| Value::from(v.as_str()));
-                map.put(hash_code(&key), key, value);
+                if let Some(value) = stack.capability(name) {
+                    result.insert(Value::String(name.clone()), Value::from(value));
+                } else if stack.capabilities().is_present() {
+                    result.insert(Value::String(name.clone()), Value::Null);
+                }
             }
         }
     }
-    Value::map(
-        map.into_entries()
-            .into_iter()
-            .map(|(_, key, value)| (key, value))
-            .collect(),
-    )
+    Value::map(result)
 }
 
 /// `CAPCHECK`: whether a capability is granted.
@@ -86,7 +91,7 @@ fn capcheck(stack: &mut Stack) -> Result<()> {
     Ok(())
 }
 
-/// `CAPDEL`: revoke a capability, a `LIST` of capabilities, or all of them for `NULL`.
+/// `CAPDEL`: revoke per-stack grants for a capability, a `LIST`, or all of them for `NULL`.
 fn capdel(stack: &mut Stack) -> Result<()> {
     match stack.pop()? {
         Value::String(name) => stack.revoke_capability(&name),

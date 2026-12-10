@@ -9,7 +9,7 @@
 //! therefore lives on the stack and spans lines, exactly like in Warp 10.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,6 +82,46 @@ pub trait TokenResolver {
 
 /// Prefix of the token attributes that carry capabilities (`CAPABILITIES_PREFIX`).
 pub const CAPABILITIES_PREFIX: &str = ".cap:";
+
+/// Per-stack grants, including whether a capability container has been created.
+///
+/// Mutable map access creates the container. Cloning this value preserves its presence, so
+/// capability snapshots can restore it even when the map is empty.
+#[derive(Clone, Debug, Default)]
+pub struct CapabilityGrants {
+    entries: IndexMap<String, String>,
+    present: bool,
+}
+
+impl Deref for CapabilityGrants {
+    type Target = IndexMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for CapabilityGrants {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.present = true;
+        &mut self.entries
+    }
+}
+
+impl CapabilityGrants {
+    pub(crate) fn is_present(&self) -> bool {
+        self.present
+    }
+
+    pub(crate) fn ensure_present(&mut self) {
+        self.present = true;
+    }
+
+    /// Remove a grant without creating a capability container when none exists.
+    pub fn shift_remove(&mut self, name: &str) -> Option<String> {
+        self.entries.shift_remove(name)
+    }
+}
 
 /// The Warp 10 revision this runtime reproduces (`Revision.REVISION`), reported by `REV` and
 /// compared by `MINREV` / `MAXREV`.
@@ -201,10 +241,9 @@ pub struct Stack {
     /// The datastore the datastore functions (`FETCH`, `FIND`…) work on, when one is connected.
     datastore: Option<Arc<dyn Datastore>>,
     config: IndexMap<String, String>,
-    /// Effective capabilities granted to the script (`Capabilities`).
-    capabilities: IndexMap<String, String>,
-    /// Names of host defaults, which script-level `CAPDEL` cannot revoke.
-    default_capability_names: HashSet<String>,
+    /// Per-stack grants are separate from the non-revocable host defaults.
+    capabilities: CapabilityGrants,
+    default_capabilities: IndexMap<String, String>,
     /// Capabilities a `GUARD`ed macro exports to its caller (`EXPORTED_CAPABILITIES_ATTR`);
     /// `None` outside `GUARD`. `None` entries stand for Java's `null` name.
     exported_capabilities: Option<Vec<Option<String>>>,
@@ -258,8 +297,8 @@ impl Stack {
             deadline: None,
             secure_codec: None,
             datastore: None,
-            capabilities: IndexMap::new(),
-            default_capability_names: HashSet::new(),
+            capabilities: CapabilityGrants::default(),
+            default_capabilities: IndexMap::new(),
             exported_capabilities: None,
             token_resolver: None,
             interactive_writer: None,
@@ -564,40 +603,41 @@ impl Stack {
         self.config = config;
     }
 
-    /// The value of the capability `name`, if granted (`Capabilities.get(stack, name)`).
+    /// The value of a per-stack grant, or the host default if no grant exists.
     pub fn capability(&self, name: &str) -> Option<&str> {
-        self.capabilities.get(name).map(String::as_str)
+        self.capabilities
+            .get(name)
+            .or_else(|| self.default_capabilities.get(name))
+            .map(String::as_str)
     }
 
-    /// All the capabilities granted to the script, in insertion order.
-    pub fn capabilities(&self) -> &IndexMap<String, String> {
+    /// The per-stack grants, excluding host defaults.
+    pub fn capabilities(&self) -> &CapabilityGrants {
         &self.capabilities
     }
 
-    /// Install the host's default capabilities, which WarpScript `CAPDEL` cannot revoke.
+    /// Install or update host defaults without changing per-stack grants.
     pub fn install_default_capabilities(&mut self, defaults: IndexMap<String, String>) {
-        self.default_capability_names
-            .extend(defaults.keys().cloned());
-        self.capabilities.extend(defaults);
+        self.default_capabilities.extend(defaults);
     }
 
-    /// Mutable access to effective capabilities. Script-level `CAPDEL` uses the
-    /// default-preserving revocation methods instead.
-    pub fn capabilities_mut(&mut self) -> &mut IndexMap<String, String> {
+    /// Mutable access to per-stack grants, excluding host defaults.
+    pub fn capabilities_mut(&mut self) -> &mut CapabilityGrants {
         &mut self.capabilities
     }
 
-    /// Revoke a named capability unless it is a host default (`CAPDEL`).
-    pub(crate) fn revoke_capability(&mut self, name: &str) {
-        if !self.default_capability_names.contains(name) {
-            self.capabilities.shift_remove(name);
-        }
+    pub(crate) fn default_capabilities(&self) -> &IndexMap<String, String> {
+        &self.default_capabilities
     }
 
-    /// Revoke every non-default capability (`NULL CAPDEL`).
+    /// Revoke a named per-stack grant, exposing any host default.
+    pub(crate) fn revoke_capability(&mut self, name: &str) {
+        self.capabilities.shift_remove(name);
+    }
+
+    /// Revoke all per-stack grants without discarding their container.
     pub(crate) fn revoke_non_default_capabilities(&mut self) {
-        let defaults = &self.default_capability_names;
-        self.capabilities.retain(|name, _| defaults.contains(name));
+        self.capabilities.entries.clear();
     }
 
     /// The capabilities exported by the running `GUARD`ed macro, `None` outside `GUARD`.

@@ -430,12 +430,22 @@ fn guard(stack: &mut Stack) -> Result<()> {
         stack.show(hidden as i64);
     }
 
+    let copy_exported = outer_exported
+        .as_ref()
+        .is_some_and(|names| names.contains(&None));
     let exported = stack
         .set_exported_capabilities(outer_exported)
         .unwrap_or_default();
-    let copy_exported = exported.contains(&None);
     let new_capabilities = std::mem::replace(stack.capabilities_mut(), saved_capabilities);
     let merged = result.map(|()| {
+        // Warp 10 exports only from a macro that has a capability container, and only then
+        // reaches the enclosing GUARD's export set.
+        if !new_capabilities.is_present() {
+            return;
+        }
+        if !exported.is_empty() {
+            stack.capabilities_mut().ensure_present();
+        }
         for cap in exported.iter().flatten() {
             if copy_exported
                 && let Some(outer) = stack.exported_capabilities_mut()

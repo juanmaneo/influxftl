@@ -233,7 +233,7 @@ fn invalid_or_reserved_script_headers_are_not_written() {
 }
 
 #[test]
-fn capability_header_adds_tokens_without_overriding_host_capabilities() {
+fn capability_header_tokens_override_host_defaults() {
     let request = post_with_capabilities(
         "'first' CAPGET 'other' CAPGET 'shared' CAPGET",
         "first, second,",
@@ -241,7 +241,7 @@ fn capability_header_adds_tokens_without_overriding_host_capabilities() {
     let text = answer_with_config(&request, &capability_host_config());
     assert_eq!(
         status_and_body(&text),
-        ("HTTP/1.1 200 OK", r#"["host","second","first"]"#)
+        ("HTTP/1.1 200 OK", r#"["token","second","first"]"#)
     );
 }
 

@@ -296,7 +296,7 @@ fn host_capabilities_and_request_exposed_headers_reach_the_script() -> Result<()
     })?;
     assert_eq!(
         response_parts(&response)?,
-        ("HTTP/1.1 200 OK", r#"["host","second","first"]"#)
+        ("HTTP/1.1 200 OK", r#"["token","second","first"]"#)
     );
 
     let mut request = post("/api/v0/exec", "$requestHeaders 'X-Test' GET");
