@@ -289,15 +289,23 @@ impl Motion {
     }
 }
 
+/// The JDK 8 `Math.toRadians` order used by Warp 10 3.5.
+fn jdk8_radians(degrees: f64) -> f64 {
+    degrees / 180.0 * std::f64::consts::PI
+}
+
 /// `TrueCourse`: the initial course from `from` to `to` in degrees, `[0, 360)`. As in
 /// Warp 10, the first term uses the cosine of the destination's longitude.
 fn true_course(from: i64, to: i64) -> f64 {
     let (lat1, lon1) = geoxp::from_geoxp_point(from);
     let (lat2, lon2) = geoxp::from_geoxp_point(to);
-    let (lat1, lon1) = (lat1.to_radians(), lon1.to_radians());
-    let (lat2, lon2) = (lat2.to_radians(), lon2.to_radians());
-    let y = (lon1 - lon2).sin() * lon2.cos();
-    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * (lon1 - lon2).cos();
+    let lat1_radians = jdk8_radians(lat1);
+    let lon1_radians = jdk8_radians(lon1);
+    let lat2_radians = jdk8_radians(lat2);
+    let lon2_radians = jdk8_radians(lon2);
+    let y = (lon1_radians - lon2_radians).sin() * lon2_radians.cos();
+    let x = lat1_radians.cos() * lat2_radians.sin()
+        - lat1_radians.sin() * lat2_radians.cos() * (lon1_radians - lon2_radians).cos();
     let mut tc = jmath::ieee_remainder(y.atan2(x), 2.0 * std::f64::consts::PI);
     if tc < 0.0 {
         tc = tc + std::f64::consts::PI + std::f64::consts::PI;

@@ -782,10 +782,8 @@ as in Warp 10 and snapshot as that builder call. The differences:
   last datapoints of the window and Williams' west-positive formula with the cosine of the
   destination's longitude (heading east gives 270°), and a lone datapoint at
   `Long.MAX_VALUE` / `Long.MIN_VALUE` makes `GTSHelper.getFirstLastTicks` return `-1`
-  (`Index -1 out of bounds for length 1`). The degree / radian conversions are those of
-  JDK 9+ (`x * (PI / 180)`); Warp 10 3.5 on JDK 8 computes `x / 180 * PI`, so its
-  `truecourse` may differ in the last digit (`315.08876647084264` there, `315.0887664708421`
-  here).
+  (`Index -1 out of bounds for length 1`). The degree-to-radian conversion follows JDK 8's
+  `x / 180 * PI` operation order, matching Warp 10 3.5.0.
 - **The kernel smoothers** (`step width mapper.kernel.*`) use the Java weights (a width of 1
   divides 0 by 0, giving `NaN` weights for the kernels of `u`) and the Java failures: a
   `0` step raises `/ by zero`, a negative one an `ArrayIndexOutOfBoundsException`, the
