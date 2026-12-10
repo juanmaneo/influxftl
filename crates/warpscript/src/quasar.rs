@@ -22,8 +22,9 @@
 //! encoder's exact output requires the same iteration order. Callers should limit token text
 //! size before decoding: the codec does not impose a practical input or allocation limit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::{ParseIntError, TryFromIntError};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -198,6 +199,39 @@ pub enum TrlError {
         #[source]
         source: ParseIntError,
     },
+    /// The timestamp of a file named like a TRL file does not fit in a signed 64-bit integer.
+    #[error("TRL file name {name}: invalid timestamp")]
+    FileTimestamp {
+        /// The offending file name.
+        name: String,
+        /// The underlying integer parse failure.
+        #[source]
+        source: ParseIntError,
+    },
+    /// The directory contains no file named like a TRL file.
+    #[error("no TRL file in {}", path.display())]
+    NoFiles {
+        /// The scanned directory.
+        path: PathBuf,
+    },
+    /// A directory or file could not be read.
+    #[error("cannot read {}", path.display())]
+    Io {
+        /// The directory or file path.
+        path: PathBuf,
+        /// The underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A selected TRL file has a malformed entry.
+    #[error("invalid TRL file {}", path.display())]
+    File {
+        /// The malformed file.
+        path: PathBuf,
+        /// The entry error, with a line number relative to that file.
+        #[source]
+        source: Box<TrlError>,
+    },
 }
 
 /// Split a raw 16-byte SipHash key into its big-endian words.
@@ -210,11 +244,34 @@ fn key_words(key: &[u8; 16]) -> (u64, u64) {
     (u64::from_be_bytes(k0), u64::from_be_bytes(k1))
 }
 
+/// Split a file name matching the reference pattern
+/// `^([a-zA-Z0-9_-]*)\.(read|write|full)\.([0-9]*)-([a-f0-9]{32})\.trl$` into warp, type and
+/// timestamp text.
+fn split_trl_name(name: &str) -> Option<(&str, &str, &str)> {
+    let (head, digest) = name.strip_suffix(".trl")?.rsplit_once('-')?;
+    let digest_ok = digest.len() == 32
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mut parts = head.split('.');
+    let (warp, kind, stamp) = (parts.next()?, parts.next()?, parts.next()?);
+    let warp_ok = warp
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let valid = digest_ok
+        && parts.next().is_none()
+        && warp_ok
+        && matches!(kind, "read" | "write" | "full")
+        && stamp.bytes().all(|b| b.is_ascii_digit());
+    valid.then_some((warp, kind, stamp))
+}
+
 /// A caller-managed snapshot of revoked tokens, applications and refresh cutoffs.
 ///
 /// Applications are identified, as in Warp 10, by the keyed SipHash-2-4 of their UTF-8 name
 /// under the `SIPHASH_APPID` key, with the empty name mapping to zero.
-/// This does not load, select, or refresh files.
+/// [`TokenRevocationList::load_directory`] reads a directory once; callers decide when to reload
+/// it and must reapply any caller-managed refresh cutoffs to the new snapshot.
 #[derive(Clone)]
 pub struct TokenRevocationList {
     app_key: (u64, u64),
@@ -263,6 +320,75 @@ impl TokenRevocationList {
     /// Rejects malformed hashes; unlike the reference, hashes must be exactly 16 hex digits.
     pub fn parse(text: &str, app_key: &[u8; 16]) -> std::result::Result<Self, TrlError> {
         let mut list = Self::new(app_key);
+        list.add_entries(text)?;
+        Ok(list)
+    }
+
+    /// Load a snapshot from a directory of Warp 10 `<warp>.<read|write|full>.<timestamp>-<md5>.trl`
+    /// files, once. As in the Warp 10 3.5.0 loader, only the file with the greatest timestamp
+    /// (the first by name on a tie) is read for each `<warp>.<type>` pair, and every selected file
+    /// is merged. Other names are ignored.
+    ///
+    /// Differences from the reference, which logs a failing file and keeps going or keeps the
+    /// previous list: any unreadable or malformed selected file, or a directory with no TRL file,
+    /// is an error and no partial snapshot is returned. Callers must handle errors and stale
+    /// snapshots appropriately. The md5 in the name is not verified, and there is no periodic
+    /// reload or change detection.
+    ///
+    /// # Errors
+    /// Returns [`TrlError`] on I/O failure, a file timestamp out of range, a malformed entry, or
+    /// when no file matches.
+    pub fn load_directory(
+        directory: impl AsRef<Path>,
+        app_key: &[u8; 16],
+    ) -> std::result::Result<Self, TrlError> {
+        let directory = directory.as_ref();
+        let io_error = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| TrlError::Io { path, source }
+        };
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(directory).map_err(io_error(directory))? {
+            let entry = entry.map_err(io_error(directory))?;
+            // A name that is not valid UTF-8 cannot match the ASCII pattern, so the lossy form is
+            // never used to open a file.
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        let mut latest: BTreeMap<(&str, &str), (i64, &str)> = BTreeMap::new();
+        for name in &names {
+            let Some((warp, kind, stamp)) = split_trl_name(name) else {
+                continue;
+            };
+            let timestamp = stamp
+                .parse::<i64>()
+                .map_err(|source| TrlError::FileTimestamp {
+                    name: name.clone(),
+                    source,
+                })?;
+            let current = latest.entry((warp, kind)).or_insert((timestamp, name));
+            if timestamp > current.0 {
+                *current = (timestamp, name);
+            }
+        }
+        if latest.is_empty() {
+            return Err(TrlError::NoFiles {
+                path: directory.to_path_buf(),
+            });
+        }
+        let mut list = Self::new(app_key);
+        for (_, name) in latest.into_values() {
+            let path = directory.join(name);
+            let text = std::fs::read_to_string(&path).map_err(io_error(&path))?;
+            list.add_entries(&text).map_err(|source| TrlError::File {
+                path,
+                source: Box::new(source),
+            })?;
+        }
+        Ok(list)
+    }
+
+    fn add_entries(&mut self, text: &str) -> std::result::Result<(), TrlError> {
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
             let entry = raw.trim_matches(|character: char| character <= ' ');
@@ -270,7 +396,7 @@ impl TokenRevocationList {
                 continue;
             }
             if let Some(application) = entry.strip_prefix('+') {
-                list.applications.insert(list.application_hash(application));
+                self.applications.insert(self.application_hash(application));
                 continue;
             }
             if entry.len() != 16 {
@@ -281,9 +407,9 @@ impl TokenRevocationList {
             }
             let hash = u64::from_str_radix(entry, 16)
                 .map_err(|source| TrlError::TokenHashDigits { line, source })?;
-            list.hashes.insert(hash);
+            self.hashes.insert(hash);
         }
-        Ok(list)
+        Ok(())
     }
 
     /// Set the issuance cutoff in Unix milliseconds for an application, replacing any prior cutoff.

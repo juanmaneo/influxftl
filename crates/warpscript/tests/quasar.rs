@@ -58,6 +58,137 @@ fn write_record() -> WriteToken {
 }
 
 #[test]
+fn directory_trl_selection_and_loading() -> TestResult {
+    let dir = scratch_dir("select")?;
+    let suffix = "0123456789abcdef0123456789abcdef";
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut token = write_record();
+    token.expiry_timestamp = i64::MAX;
+    let text = codec.encode_write(&token)?;
+    std::fs::write(dir.join(format!("a.write.1-{suffix}.trl")), "+old\n")?;
+    std::fs::write(
+        dir.join(format!("a.write.2-{suffix}.trl")),
+        format!("{:016x}\n", codec.token_revocation_hash(&text)),
+    )?;
+    std::fs::write(dir.join(format!("a.read.1-{suffix}.trl")), "+app\n")?;
+    std::fs::write(dir.join(format!("b.full.1-{suffix}.trl")), "+other\n")?;
+    std::fs::write(dir.join("ignored.trl"), "bad")?;
+    let list = TokenRevocationList::load_directory(&dir, &SIP)?;
+    assert!(matches!(
+        codec.decode_write_with_trl(&text, &list),
+        Err(QuasarError::Revoked)
+    ));
+    token.app_name = "app".into();
+    token.issuance_timestamp = 1;
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&token)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ),
+        "the selected read list should revoke the issuer of a write token"
+    );
+    token.app_name = "other".into();
+    assert!(matches!(
+        codec.decode_write_with_trl(&codec.encode_write(&token)?, &list),
+        Err(QuasarError::ApplicationRevoked)
+    ));
+    token.app_name = "old".into();
+    assert!(
+        codec
+            .decode_write_with_trl(&codec.encode_write(&token)?, &list)
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_trl_errors_are_not_silenced() -> TestResult {
+    let dir = scratch_dir("errors")?;
+    assert!(TokenRevocationList::load_directory(&dir, &SIP).is_err());
+    std::fs::write(
+        dir.join("a.full.1-0123456789abcdef0123456789abcdef.trl"),
+        "bad\n",
+    )?;
+    let err =
+        TokenRevocationList::load_directory(&dir, &SIP).expect_err("malformed file must fail");
+    assert!(std::error::Error::source(&err).is_some());
+    assert!(TokenRevocationList::load_directory(dir.join("missing"), &SIP).is_err());
+    Ok(())
+}
+
+fn scratch_dir(label: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "influxftl-quasar-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+#[test]
+fn directory_trl_breaks_timestamp_ties_by_file_name() -> TestResult {
+    let dir = scratch_dir("ties")?;
+    std::fs::write(
+        dir.join("c.read.5-0123456789abcdef0123456789abcdef.trl"),
+        "+first\n",
+    )?;
+    std::fs::write(
+        dir.join("c.read.5-ffffffffffffffffffffffffffffffff.trl"),
+        "+second\n",
+    )?;
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let list = TokenRevocationList::load_directory(&dir, &SIP)?;
+    let mut token = write_record();
+    token.expiry_timestamp = i64::MAX;
+    token.app_name = "first".into();
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&token)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ),
+        "the first name should win the tie"
+    );
+    token.app_name = "second".into();
+    assert!(
+        codec
+            .decode_write_with_trl(&codec.encode_write(&token)?, &list)
+            .is_ok(),
+        "the later name should lose the tie"
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_trl_rejects_overflowing_timestamps_and_unreadable_selections() -> TestResult {
+    let suffix = "0123456789abcdef0123456789abcdef";
+    let overflow = scratch_dir("overflow")?;
+    std::fs::write(
+        overflow.join(format!("a.read.99999999999999999999-{suffix}.trl")),
+        "+app\n",
+    )?;
+    assert!(
+        matches!(
+            TokenRevocationList::load_directory(&overflow, &SIP),
+            Err(TrlError::FileTimestamp { .. })
+        ),
+        "an overflowing file timestamp should be reported"
+    );
+    let unreadable = scratch_dir("unreadable")?;
+    std::fs::create_dir(unreadable.join(format!("a.full.1-{suffix}.trl")))?;
+    assert!(
+        matches!(
+            TokenRevocationList::load_directory(&unreadable, &SIP),
+            Err(TrlError::Io { .. })
+        ),
+        "a selected entry that cannot be read as a file should be reported"
+    );
+    Ok(())
+}
+
+#[test]
 fn token_trl_checked_decoding() -> TestResult {
     let codec = QuasarCodec::new(&AES, &SIP)?;
     let mut read = read_record();
