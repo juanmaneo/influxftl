@@ -492,11 +492,16 @@ impl Hash for Value {
                     item.hash(state);
                 }
             }
-            Value::Map(m) => {
-                for (k, v) in m.borrow().iter() {
-                    k.hash(state);
-                    v.hash(state);
+            Value::Map(map) => {
+                // Map equality ignores insertion order, so its hash must too.
+                let mut entry_hash_sum = 0u64;
+                for (key, value) in map.borrow().iter() {
+                    let mut entry_hasher = std::collections::hash_map::DefaultHasher::new();
+                    key.hash(&mut entry_hasher);
+                    value.hash(&mut entry_hasher);
+                    entry_hash_sum = entry_hash_sum.wrapping_add(entry_hasher.finish());
                 }
+                entry_hash_sum.hash(state);
             }
             Value::Set(s) => {
                 // Order independent, like `AbstractSet.hashCode`.

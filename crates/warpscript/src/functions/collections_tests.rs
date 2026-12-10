@@ -792,6 +792,15 @@ fn unique_and_contains() {
 }
 
 #[test]
+fn unique_maps_ignores_entry_order() {
+    assert_eq!(
+        show("[ { 'a' 1 'b' 2 } { 'b' 2 'a' 1 } ] UNIQUE SIZE"),
+        "1",
+        "equal maps with different insertion orders should be unique"
+    );
+}
+
+#[test]
 fn containskey_and_containsvalue() {
     assert_stack(
         "{ 'a' 1 } 'a' CONTAINSKEY",
