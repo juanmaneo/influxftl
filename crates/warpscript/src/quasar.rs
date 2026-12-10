@@ -7,9 +7,9 @@
 //! strictly before the current time. `decode_*_unvalidated` performs the same integrity checks
 //! without the expiry check, for callers that must inspect expired tokens and then apply
 //! `ensure_unexpired_at` themselves. It is **not** token authorization: it does not check
-//! issuance time, application revocation, policies, or access rights. The optional
-//! `*_with_trl` methods check a caller-managed token revocation snapshot, not application
-//! revocation or automatic TRL loading. Callers must apply remaining checks separately.
+//! revocation, policies, or access rights. The optional `*_with_trl` methods check a
+//! caller-managed revocation snapshot, but do not load it automatically. Callers must apply
+//! remaining authorization checks separately.
 //! Treat keys and token strings as secrets, and avoid
 //! exposing detailed decoding errors to untrusted clients. This is the legacy Quasar
 //! construction, not a general-purpose AEAD or an independently audited security boundary.
@@ -22,7 +22,7 @@
 //! encoder's exact output requires the same iteration order. Callers should limit token text
 //! size before decoding: the codec does not impose a practical input or allocation limit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::{ParseIntError, TryFromIntError};
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
@@ -137,7 +137,10 @@ pub enum QuasarError {
     /// The token is present in the supplied revocation list.
     #[error("token revoked")]
     Revoked,
-    /// The token expiry is strictly before the current time.
+    /// The issuing application is revoked.
+    #[error("application revoked")]
+    ApplicationRevoked,
+    /// The token expired or was issued before its application's refresh cutoff.
     #[error("token expired")]
     Expired,
     /// The system clock is before the Unix epoch.
@@ -174,7 +177,7 @@ pub enum QuasarError {
 
 type Result<T> = std::result::Result<T, QuasarError>;
 
-/// Errors parsing a token-only TRL snapshot.
+/// Errors parsing a TRL snapshot.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TrlError {
@@ -195,38 +198,35 @@ pub enum TrlError {
         #[source]
         source: ParseIntError,
     },
-    /// Application revocation requires checks not implemented by this API.
-    #[error("application revocation unsupported on line {line}")]
-    UnsupportedApplication {
-        /// One-based line number.
-        line: usize,
-    },
 }
 
-/// A caller-managed snapshot of token hashes from TRL files.
+/// A caller-managed snapshot of revoked tokens, applications and refresh cutoffs.
 ///
-/// This does not load, select, or refresh files or handle application revocation.
+/// This does not load, select, or refresh files.
 #[derive(Debug, Clone, Default)]
 pub struct TokenRevocationList {
     hashes: HashSet<u64>,
+    applications: HashSet<String>,
+    refresh_after: HashMap<String, i64>,
 }
 
 impl TokenRevocationList {
-    /// Parse token hashes, skipping blank lines and comments.
+    /// Parse token hashes and `+application` entries, skipping blank lines and comments.
+    /// Application names are matched exactly, unlike the reference's keyed hash comparison.
     ///
     /// # Errors
-    /// Rejects malformed hashes and application revocation entries; unlike the reference,
-    /// hashes must be exactly 16 hex digits and a longer line is not truncated.
+    /// Rejects malformed hashes; unlike the reference, hashes must be exactly 16 hex digits.
     pub fn parse(text: &str) -> std::result::Result<Self, TrlError> {
-        let mut hashes = HashSet::new();
+        let mut list = Self::default();
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
             let entry = raw.trim_matches(|character: char| character <= ' ');
             if entry.is_empty() || entry.starts_with('#') {
                 continue;
             }
-            if entry.starts_with('+') {
-                return Err(TrlError::UnsupportedApplication { line });
+            if let Some(application) = entry.strip_prefix('+') {
+                list.applications.insert(application.to_owned());
+                continue;
             }
             if entry.len() != 16 {
                 return Err(TrlError::TokenHashLength {
@@ -236,9 +236,29 @@ impl TokenRevocationList {
             }
             let hash = u64::from_str_radix(entry, 16)
                 .map_err(|source| TrlError::TokenHashDigits { line, source })?;
-            hashes.insert(hash);
+            list.hashes.insert(hash);
         }
-        Ok(Self { hashes })
+        Ok(list)
+    }
+
+    /// Set the issuance cutoff in Unix milliseconds for an application, replacing any prior cutoff.
+    /// The reference checks cutoffs but does not populate them from TRL files.
+    pub fn set_application_refresh(&mut self, application: &str, cutoff: i64) {
+        self.refresh_after.insert(application.to_owned(), cutoff);
+    }
+
+    fn ensure_issuer_accepted(&self, application: &str, issuance: i64) -> Result<()> {
+        if self
+            .refresh_after
+            .get(application)
+            .is_some_and(|&cutoff| issuance < cutoff)
+        {
+            return Err(QuasarError::Expired);
+        }
+        if self.applications.contains(application) {
+            return Err(QuasarError::ApplicationRevoked);
+        }
+        Ok(())
     }
 }
 
@@ -397,32 +417,39 @@ impl QuasarCodec {
         siphash24_palindromic(self.sip_key, text.as_bytes())
     }
 
-    /// Decode a read token after checking the supplied token revocation snapshot.
-    /// This is not authorization; application revocation and refresh are not checked.
+    /// Decode a read token and check token revocation, expiry, refresh and application revocation.
+    /// This is not authorization; policies and access rights are not checked.
     ///
     /// # Errors
-    /// Returns [`QuasarError::Revoked`] if listed, or a decode error.
+    /// Returns a revocation, expiry, clock, or decoding error.
     pub fn decode_read_with_trl(
         &self,
         text: &str,
         list: &TokenRevocationList,
     ) -> Result<ReadToken> {
         self.ensure_not_revoked(text, list)?;
-        self.decode_read(text)
+        let token = self.decode_read(text)?;
+        list.ensure_issuer_accepted(
+            token.app_name.as_deref().unwrap_or(""),
+            token.issuance_timestamp,
+        )?;
+        Ok(token)
     }
 
-    /// Decode a write token after checking the supplied token revocation snapshot.
-    /// This is not authorization; application revocation and refresh are not checked.
+    /// Decode a write token and check token revocation, expiry, refresh and application revocation.
+    /// This is not authorization; policies and access rights are not checked.
     ///
     /// # Errors
-    /// Returns [`QuasarError::Revoked`] if listed, or a decode error.
+    /// Returns a revocation, expiry, clock, or decoding error.
     pub fn decode_write_with_trl(
         &self,
         text: &str,
         list: &TokenRevocationList,
     ) -> Result<WriteToken> {
         self.ensure_not_revoked(text, list)?;
-        self.decode_write(text)
+        let token = self.decode_write(text)?;
+        list.ensure_issuer_accepted(&token.app_name, token.issuance_timestamp)?;
+        Ok(token)
     }
 
     fn ensure_not_revoked(&self, text: &str, list: &TokenRevocationList) -> Result<()> {

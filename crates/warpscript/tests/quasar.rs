@@ -151,14 +151,92 @@ fn token_trl_rejects_non_hex_hashes_keeping_the_cause() {
 }
 
 #[test]
-fn token_trl_refuses_application_revocation() {
+fn application_revocation_checks_issuer_for_both_token_types() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut read = read_record();
+    read.expiry_timestamp = i64::MAX;
+    let mut write = write_record();
+    write.expiry_timestamp = i64::MAX;
+    let list = TokenRevocationList::parse("# x\n+app\n")?;
     assert!(
         matches!(
-            TokenRevocationList::parse("# x\n+app\n"),
-            Err(TrlError::UnsupportedApplication { line: 2 })
+            codec.decode_read_with_trl(&codec.encode_read(&read)?, &list),
+            Err(QuasarError::ApplicationRevoked)
         ),
-        "application revocation should be refused, not ignored"
+        "read issuer should be revoked"
     );
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&write)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ),
+        "write issuer should be revoked"
+    );
+    read.app_name = Some("other".into());
+    read.apps.push("app".into());
+    assert_eq!(
+        codec.decode_read_with_trl(&codec.encode_read(&read)?, &list)?,
+        read,
+        "accessible applications are not the issuer"
+    );
+    Ok(())
+}
+
+#[test]
+fn application_refresh_rejects_issuance_strictly_before_cutoff() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut list = TokenRevocationList::default();
+    list.set_application_refresh("app", 100);
+    let mut read = read_record();
+    read.expiry_timestamp = i64::MAX;
+    read.issuance_timestamp = 99;
+    let mut write = write_record();
+    write.expiry_timestamp = i64::MAX;
+    write.issuance_timestamp = 99;
+    assert!(
+        matches!(
+            codec.decode_read_with_trl(&codec.encode_read(&read)?, &list),
+            Err(QuasarError::Expired)
+        ),
+        "old read token should expire"
+    );
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&write)?, &list),
+            Err(QuasarError::Expired)
+        ),
+        "old write token should expire"
+    );
+    read.issuance_timestamp = 100;
+    write.issuance_timestamp = 100;
+    assert_eq!(
+        codec.decode_read_with_trl(&codec.encode_read(&read)?, &list)?,
+        read,
+        "read token at cutoff should remain valid"
+    );
+    assert_eq!(
+        codec.decode_write_with_trl(&codec.encode_write(&write)?, &list)?,
+        write,
+        "write token at cutoff should remain valid"
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_and_missing_issuer_share_application_identity() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut read = read_record();
+    read.expiry_timestamp = i64::MAX;
+    read.app_name = None;
+    let list = TokenRevocationList::parse("+\n")?;
+    assert!(
+        matches!(
+            codec.decode_read_with_trl(&codec.encode_read(&read)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ),
+        "missing issuer should match empty application"
+    );
+    Ok(())
 }
 
 #[test]
