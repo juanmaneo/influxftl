@@ -76,6 +76,7 @@ pub mod openpgp;
 pub mod pickle;
 pub mod position;
 pub mod processing;
+pub mod quasar;
 pub mod rsa;
 pub mod sax;
 pub mod secure_script;
