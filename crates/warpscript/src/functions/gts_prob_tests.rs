@@ -261,6 +261,10 @@ fn probability() {
             Ok(r#"["{ NULL 0.16666666666666666 'a' 0.3333333333333333 'b' 0.5  } PROBABILITY "]"#),
         ),
         (
+            r"{ 'b' 1 'a' 2 } PROBABILITY SNAPSHOT",
+            Ok(r#"["{ 'a' 0.6666666666666666 'b' 0.3333333333333333  } PROBABILITY "]"#),
+        ),
+        (
             r"{ NULL 1 'a' 2 'b' 3 } PROBABILITY NULL SWAP EVAL",
             Ok(r"[0.16666666666666666]"),
         ),

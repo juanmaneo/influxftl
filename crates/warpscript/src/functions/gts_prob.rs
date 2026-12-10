@@ -16,7 +16,9 @@ use super::gts_stats::value_counts;
 use super::template::trim_control;
 use crate::error::series::SeriesError;
 use crate::error::{Class, Error, Result};
+use crate::functions::stringformat::{hash_code, java_value_order};
 use crate::gts::{GeoTimeSerie, Gts};
+use crate::hash_order_map::HashOrderMap;
 use crate::macros::{Callable, StackFunction, StackObject};
 use crate::snapshot::value_snapshot;
 use crate::stack::Stack;
@@ -147,7 +149,7 @@ fn cprob(stack: &mut Stack) -> Result<()> {
 /// The function `PROBABILITY` builds: the probability of the value on top of the stack.
 #[derive(Debug)]
 struct Probability {
-    probabilities: IndexMap<Value, f64>,
+    probabilities: HashOrderMap<Value, f64>,
 }
 
 impl StackObject for Probability {
@@ -157,9 +159,9 @@ impl StackObject for Probability {
 
     fn to_snapshot(&self) -> String {
         let mut out = String::from("{ ");
-        for (value, p) in &self.probabilities {
+        for (_, value, probability) in self.probabilities.iter() {
             out.push_str(&value_snapshot(value));
-            out.push_str(&value_snapshot(&Value::Double(*p)));
+            out.push_str(&value_snapshot(&Value::Double(*probability)));
         }
         out.push_str(" } PROBABILITY");
         out
@@ -167,7 +169,11 @@ impl StackObject for Probability {
 
     fn apply(&self, stack: &mut Stack) -> Result<()> {
         let value = stack.pop()?;
-        let p = self.probabilities.get(&value).copied().unwrap_or(0.0);
+        let p = self
+            .probabilities
+            .get(hash_code(&value), &value)
+            .copied()
+            .unwrap_or(0.0);
         stack.push(Value::Double(p));
         Ok(())
     }
@@ -198,11 +204,10 @@ fn probability(stack: &mut Stack) -> Result<()> {
         total += c;
         counts.push(c);
     }
-    let probabilities = histogram
-        .keys()
-        .zip(counts)
-        .map(|(key, c)| (key.clone(), c / total))
-        .collect();
+    let mut probabilities = HashOrderMap::new().with_order(java_value_order);
+    for (key, count) in histogram.keys().zip(counts) {
+        probabilities.put(hash_code(key), key.clone(), count / total);
+    }
     stack.push(StackFunction::value(Callable::Object(Rc::new(
         Probability { probabilities },
     ))));

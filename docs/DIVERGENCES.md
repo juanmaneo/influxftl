@@ -660,9 +660,9 @@ unstable, order), `GeoTimeSerie.toString` and `dump` (`TOSTRING`), and the JSON 
   (§5.3), `SRANDPDF` from the `PRNG` sequence exactly like Warp 10.
 - **`PROB` / `CPROB` / `PROBABILITY`** follow Warp 10: `CPROB` with a separator sorts its
   input by value in place and fails with `NullPointerException` when an event has leading or
-  trailing blanks (it counts the trimmed events but looks the untrimmed ones up). The
-  `PROBABILITY` function lists its values in insertion order in its snapshot (Warp 10:
-  `HashMap` order).
+  trailing blanks (it counts the trimmed events but looks the untrimmed ones up). `PROBABILITY`
+  snapshots its values in modeled Java `HashMap` order; identity-hashed object keys remain
+  process-dependent.
 - **`LOWESS` / `RLOWESS` / `POLYFIT`** compute bit-identical results (the polynomial fits
   of degree two and more go through a port of Commons Math's Levenberg-Marquardt optimizer,
   `curvefit.rs`) and keep Warp 10's quirks: a negative `RLOWESS` radius is truncated to `0`
