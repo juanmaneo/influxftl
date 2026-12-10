@@ -90,9 +90,11 @@ use std::sync::OnceLock;
 
 use crate::error::Result;
 use crate::error::stack::StackError;
+use crate::functions::stringformat::{hash_code, java_value_order};
+use crate::hash_order_map::HashOrderMap;
 use crate::macros::{BuilderFn, StackFn};
 use crate::stack::Stack;
-use crate::value::FunctionObject;
+use crate::value::{FunctionObject, Value};
 
 /// Constructor of a function object (mapper, reducer…) from its registered name.
 pub type ObjectFn = fn(&'static str) -> Rc<dyn FunctionObject>;
@@ -293,6 +295,22 @@ pub fn registered_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = registry().keys().copied().collect();
     names.sort_unstable();
     names
+}
+
+/// Names in the iteration order of Warp 10's Java `HashMap` registry.
+pub(crate) fn registered_names_in_java_order() -> Vec<&'static str> {
+    let mut ordered = HashOrderMap::new().with_order(java_value_order);
+    for table in TABLES.iter().chain(extra_tables()) {
+        for (name, _) in *table {
+            let key = Value::from(*name);
+            ordered.put(hash_code(&key), key, *name);
+        }
+    }
+    ordered
+        .into_entries()
+        .into_iter()
+        .map(|(_, _, name)| name)
+        .collect()
 }
 
 /// Apply the stack function `name` to `stack`.

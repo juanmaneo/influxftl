@@ -177,7 +177,7 @@ fn functions(stack: &mut Stack) -> Result<()> {
     if stack.capability("inventory").is_none() {
         return Err(fail("FUNCTIONS", "missing capability 'inventory'."));
     }
-    let names: Vec<Value> = super::registered_names()
+    let names: Vec<Value> = super::registered_names_in_java_order()
         .into_iter()
         .map(Value::from)
         .collect();

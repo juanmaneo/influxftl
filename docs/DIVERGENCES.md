@@ -425,7 +425,6 @@ these differences:
   (no Java extension can be loaded).
 - **`REPORT`** produces the revision and runtime sections only (no JVM memory, Sensision
   metrics, extensions or plugins); it still requires the `report` capability.
-- **`FUNCTIONS`** lists the functions in alphabetical order (Warp 10: hash order).
 - **Symbol-table enumeration after growth and removal.** `SYMBOLS` and the symbol portion of
   `SNAPSHOTALL` use Java string hashes for the currently bound names, but the port rebuilds a
   fresh table and does not retain the persistent Java symbol table's capacity; after growth

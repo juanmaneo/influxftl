@@ -54,6 +54,14 @@ fn functions_needs_the_inventory_capability() {
     assert!(names.contains(&Value::from("DUP")));
     assert!(names.contains(&Value::from("FUNCTIONS")));
     assert_eq!(names.len(), super::registered_names().len());
+    let position = |name: &str| {
+        names
+            .iter()
+            .position(|value| value.as_str() == Some(name))
+            .expect("the function should be registered")
+    };
+    // At 4096 buckets, STORE hashes to 1144 and CAPGET to 3146; this reverses alphabetic order.
+    assert!(position("STORE") < position("CAPGET"));
 }
 
 #[test]
