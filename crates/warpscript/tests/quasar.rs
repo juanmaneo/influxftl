@@ -2,7 +2,9 @@
 
 //! Public API interoperability and malformed-token tests for Quasar.
 
-use warpscript::quasar::{QuasarCodec, QuasarError, ReadToken, StringMap, WriteToken};
+use warpscript::quasar::{
+    QuasarCodec, QuasarError, ReadToken, StringMap, TokenRevocationList, TrlError, WriteToken,
+};
 
 const AES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const SIP: [u8; 16] = [
@@ -53,6 +55,110 @@ fn write_record() -> WriteToken {
         labels: Some(map("site", "paris")),
         attributes: Some(StringMap::new()),
     }
+}
+
+#[test]
+fn token_trl_checked_decoding() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut read = read_record();
+    read.expiry_timestamp = i64::MAX;
+    let mut write = write_record();
+    write.expiry_timestamp = i64::MAX;
+    let read_text = codec.encode_read(&read)?;
+    let write_text = codec.encode_write(&write)?;
+    let list = TokenRevocationList::parse(&format!(
+        " # comment\n\n{:016x}\n",
+        codec.token_revocation_hash(&read_text)
+    ))?;
+    assert!(matches!(
+        codec.decode_read_with_trl(&read_text, &list),
+        Err(QuasarError::Revoked)
+    ));
+    assert_eq!(codec.decode_write_with_trl(&write_text, &list)?, write);
+    let list = TokenRevocationList::parse(&format!(
+        "{:016X}\n",
+        codec.token_revocation_hash(&write_text)
+    ))?;
+    assert!(matches!(
+        codec.decode_write_with_trl(&write_text, &list),
+        Err(QuasarError::Revoked)
+    ));
+    assert_eq!(codec.decode_read_with_trl(&read_text, &list)?, read);
+    assert!(matches!(
+        codec.decode_read_with_trl("!", &list),
+        Err(QuasarError::Text(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn token_trl_revocation_precedes_decoding_and_expiry() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let list = TokenRevocationList::parse(&format!(
+        "{:016x}\r\n",
+        codec.token_revocation_hash("not a token")
+    ))?;
+    assert!(
+        matches!(
+            codec.decode_read_with_trl("not a token", &list),
+            Err(QuasarError::Revoked)
+        ),
+        "a listed token should be reported revoked before it is decoded"
+    );
+    let list = TokenRevocationList::parse(&format!("{:016x}", codec.token_revocation_hash(READ)))?;
+    assert!(
+        matches!(
+            codec.decode_read_with_trl(READ, &list),
+            Err(QuasarError::Revoked)
+        ),
+        "a listed expired token should be reported revoked"
+    );
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(WRITE, &TokenRevocationList::default()),
+            Err(QuasarError::Expired)
+        ),
+        "an unlisted expired token should still be reported expired"
+    );
+    Ok(())
+}
+
+#[test]
+fn token_trl_rejects_wrong_length_hashes() {
+    assert!(
+        matches!(
+            TokenRevocationList::parse("\n1234\n"),
+            Err(TrlError::TokenHashLength { line: 2, length: 4 })
+        ),
+        "short hash should be rejected with its line and length"
+    );
+}
+
+#[test]
+fn token_trl_rejects_non_hex_hashes_keeping_the_cause() {
+    for entry in ["000000000000000g", "-000000000000001"] {
+        let error =
+            TokenRevocationList::parse(entry).expect_err("non-hex digits should be rejected");
+        assert!(
+            matches!(error, TrlError::TokenHashDigits { line: 1, .. }),
+            "{entry} should report invalid digits"
+        );
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the integer parse failure should be kept as the source"
+        );
+    }
+}
+
+#[test]
+fn token_trl_refuses_application_revocation() {
+    assert!(
+        matches!(
+            TokenRevocationList::parse("# x\n+app\n"),
+            Err(TrlError::UnsupportedApplication { line: 2 })
+        ),
+        "application revocation should be refused, not ignored"
+    );
 }
 
 #[test]

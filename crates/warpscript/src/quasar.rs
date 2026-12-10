@@ -5,8 +5,10 @@
 //!
 //! Decoding verifies the wrapping and keyed checksum, and rejects a token whose expiry is
 //! strictly before the current time. It is **not** token authorization: it does not check
-//! issuance time, revocation, policies, access rights, or the TRL. Callers must apply those
-//! checks separately. Treat keys and token strings as secrets, and avoid
+//! issuance time, application revocation, policies, or access rights. The optional
+//! `*_with_trl` methods check a caller-managed token revocation snapshot, not application
+//! revocation or automatic TRL loading. Callers must apply remaining checks separately.
+//! Treat keys and token strings as secrets, and avoid
 //! exposing detailed decoding errors to untrusted clients. This is the legacy Quasar
 //! construction, not a general-purpose AEAD or an independently audited security boundary.
 //!
@@ -18,7 +20,8 @@
 //! encoder's exact output requires the same iteration order. Callers should limit token text
 //! size before decoding: the codec does not impose a practical input or allocation limit.
 
-use std::num::TryFromIntError;
+use std::collections::HashSet;
+use std::num::{ParseIntError, TryFromIntError};
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -109,6 +112,9 @@ pub enum QuasarError {
     /// The token checksum did not match the supplied SipHash key.
     #[error("invalid token checksum")]
     InvalidChecksum,
+    /// The token is present in the supplied revocation list.
+    #[error("token revoked")]
+    Revoked,
     /// The token expiry is strictly before the current time.
     #[error("token expired")]
     Expired,
@@ -145,6 +151,74 @@ pub enum QuasarError {
 }
 
 type Result<T> = std::result::Result<T, QuasarError>;
+
+/// Errors parsing a token-only TRL snapshot.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TrlError {
+    /// A token hash must be exactly 16 characters long.
+    #[error("line {line}: token hash has {length} characters, expected 16")]
+    TokenHashLength {
+        /// One-based line number.
+        line: usize,
+        /// Length of the trimmed entry, in bytes.
+        length: usize,
+    },
+    /// A token hash must contain only hexadecimal digits.
+    #[error("line {line}: invalid token hash digits")]
+    TokenHashDigits {
+        /// One-based line number.
+        line: usize,
+        /// The underlying integer parse failure.
+        #[source]
+        source: ParseIntError,
+    },
+    /// Application revocation requires checks not implemented by this API.
+    #[error("application revocation unsupported on line {line}")]
+    UnsupportedApplication {
+        /// One-based line number.
+        line: usize,
+    },
+}
+
+/// A caller-managed snapshot of token hashes from TRL files.
+///
+/// This does not load, select, or refresh files or handle application revocation.
+#[derive(Debug, Clone, Default)]
+pub struct TokenRevocationList {
+    hashes: HashSet<u64>,
+}
+
+impl TokenRevocationList {
+    /// Parse token hashes, skipping blank lines and comments.
+    ///
+    /// # Errors
+    /// Rejects malformed hashes and application revocation entries; unlike the reference,
+    /// hashes must be exactly 16 hex digits and a longer line is not truncated.
+    pub fn parse(text: &str) -> std::result::Result<Self, TrlError> {
+        let mut hashes = HashSet::new();
+        for (index, raw) in text.lines().enumerate() {
+            let line = index + 1;
+            let entry = raw.trim_matches(|character: char| character <= ' ');
+            if entry.is_empty() || entry.starts_with('#') {
+                continue;
+            }
+            if entry.starts_with('+') {
+                return Err(TrlError::UnsupportedApplication { line });
+            }
+            if entry.len() != 16 {
+                return Err(TrlError::TokenHashLength {
+                    line,
+                    length: entry.len(),
+                });
+            }
+            let hash = u64::from_str_radix(entry, 16)
+                .map_err(|source| TrlError::TokenHashDigits { line, source })?;
+            hashes.insert(hash);
+        }
+        Ok(Self { hashes })
+    }
+}
 
 /// Codec configured with the token AES key and the 16-byte SipHash key.
 ///
@@ -271,6 +345,47 @@ impl QuasarCodec {
         let token = write_token(&data)?;
         ensure_unexpired(token.expiry_timestamp, now_millis()?)?;
         Ok(token)
+    }
+
+    /// Compute the Warp 10 palindromic SipHash of the token text for a TRL entry.
+    #[must_use]
+    pub fn token_revocation_hash(&self, text: &str) -> u64 {
+        siphash24_palindromic(self.sip_key, text.as_bytes())
+    }
+
+    /// Decode a read token after checking the supplied token revocation snapshot.
+    /// This is not authorization; application revocation and refresh are not checked.
+    ///
+    /// # Errors
+    /// Returns [`QuasarError::Revoked`] if listed, or a decode error.
+    pub fn decode_read_with_trl(
+        &self,
+        text: &str,
+        list: &TokenRevocationList,
+    ) -> Result<ReadToken> {
+        self.ensure_not_revoked(text, list)?;
+        self.decode_read(text)
+    }
+
+    /// Decode a write token after checking the supplied token revocation snapshot.
+    /// This is not authorization; application revocation and refresh are not checked.
+    ///
+    /// # Errors
+    /// Returns [`QuasarError::Revoked`] if listed, or a decode error.
+    pub fn decode_write_with_trl(
+        &self,
+        text: &str,
+        list: &TokenRevocationList,
+    ) -> Result<WriteToken> {
+        self.ensure_not_revoked(text, list)?;
+        self.decode_write(text)
+    }
+
+    fn ensure_not_revoked(&self, text: &str, list: &TokenRevocationList) -> Result<()> {
+        if list.hashes.contains(&self.token_revocation_hash(text)) {
+            return Err(QuasarError::Revoked);
+        }
+        Ok(())
     }
 
     fn wrap(&self, data: &[u8]) -> String {
