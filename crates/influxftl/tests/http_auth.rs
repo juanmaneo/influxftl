@@ -92,6 +92,95 @@ fn invalid_or_duplicate_credentials_receive_a_bearer_challenge() -> Result<(), B
 }
 
 #[test]
+fn preflight_bypasses_bearer_authentication_and_body_decoding() -> Result<(), Box<dyn Error>> {
+    let config = config_with_token(ENDPOINT_TOKEN)?;
+    let valid_auth =
+        format!("Authorization: Bearer {ENDPOINT_TOKEN}\r\nCookie: session=cookie-secret\r\n");
+    for path in [
+        "/api/v0/exec",
+        "/api/v0/exec/value=%FF?x=1",
+        "/api/v0/check",
+        "/missing",
+    ] {
+        for authorization in [
+            "",
+            "Authorization: Bearer wrong\r\n",
+            "Authorization: Bearer wrong\r\nAuthorization: Bearer wrong\r\n",
+            valid_auth.as_str(),
+        ] {
+            let request = format!(
+                "OPTIONS {path} HTTP/1.1\r\nHost: x\r\nOrigin: https://example.org\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization\r\n{authorization}Content-Length: 1024\r\nContent-Encoding: gzip\r\n\r\n"
+            );
+            let response = exchange(config.clone(), request.as_bytes())?;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{path}: {response}"
+            );
+            assert!(
+                response.contains("Access-Control-Allow-Methods: OPTIONS,POST,GET\r\n"),
+                "{response}"
+            );
+            assert!(response.contains("Access-Control-Allow-Headers: X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network\r\n"), "{response}");
+            assert!(!response.contains("WWW-Authenticate:"), "{response}");
+            assert!(
+                !response.contains("Access-Control-Allow-Credentials:"),
+                "{response}"
+            );
+            assert!(!response.contains(ENDPOINT_TOKEN), "{response}");
+            assert!(!response.contains("cookie-secret"), "{response}");
+            assert!(
+                response.ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                "{response}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsafe_preflight_framing_is_rejected_with_bearer_authentication() -> Result<(), Box<dyn Error>> {
+    let config = config_with_token(ENDPOINT_TOKEN)?;
+    for headers in [
+        "Content-Length: 0\r\nContent-Length: 1\r\n",
+        "Transfer-Encoding: gzip, chunked\r\nContent-Length: 0\r\n",
+    ] {
+        for path in ["/api/v0/exec", "/missing"] {
+            let request = format!("OPTIONS {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+            let response = exchange(config.clone(), request.as_bytes())?;
+            assert!(!response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(
+                !response.contains("Access-Control-Allow-Origin:"),
+                "{response}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preflight_headers_never_authorize_script_execution() -> Result<(), Box<dyn Error>> {
+    let config = config_with_token(ENDPOINT_TOKEN)?;
+    for path in ["/api/v0/exec", "/api/v0/exec/value=1?x=1"] {
+        let request = post(
+            path,
+            "Origin: https://example.org\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization\r\n",
+            "1 2 +",
+        );
+        let response = exchange(config.clone(), &request)?;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("WWW-Authenticate: Bearer\r\n"),
+            "{response}"
+        );
+        assert!(!response.contains("[3]"), "{response}");
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_credentials_are_rejected_before_the_body_is_read() -> Result<(), Box<dyn Error>> {
     let response = exchange(
         config_with_token(ENDPOINT_TOKEN)?,

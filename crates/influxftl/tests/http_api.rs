@@ -1,6 +1,6 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 
-//! Public-API tests of the `/api/v0/exec` path-parameter contract.
+//! Public-API tests of Warp 10 HTTP endpoint behavior.
 
 use std::error::Error;
 use std::io::{self, Read, Write};
@@ -72,6 +72,140 @@ fn check_matches_warp10_for_methods_queries_and_preflight() -> Result<(), Box<dy
     }
     let response = exchange(b"GET /api/v0/check/ HTTP/1.1\r\nHost: x\r\n\r\n")?;
     assert_eq!(response_parts(&response)?.0, "HTTP/1.1 404 Not Found");
+    Ok(())
+}
+
+#[test]
+fn options_returns_the_warp10_preflight_for_every_target() -> Result<(), Box<dyn Error>> {
+    for path in [
+        "/api/v0/exec",
+        "/api/v0/exec/bad=%FF?probe=1",
+        "/api/v0/check?probe=1",
+        "/api/v0/check/",
+        "/health",
+        "/missing",
+        "*",
+    ] {
+        for headers in [
+            "",
+            "Origin: https://example.org\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type,x-custom\r\nAccess-Control-Request-Private-Network: true\r\n",
+            "Origin: null\r\nAccess-Control-Request-Method: DELETE\r\n",
+        ] {
+            let request = format!("OPTIONS {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+            let response = exchange(request.as_bytes())?;
+            assert_eq!(
+                response_parts(&response)?,
+                ("HTTP/1.1 200 OK", ""),
+                "{path}"
+            );
+            let cors_headers: Vec<&str> = response
+                .lines()
+                .filter(|line| line.starts_with("Access-Control-"))
+                .collect();
+            assert_eq!(
+                cors_headers,
+                [
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Private-Network: true",
+                    "Access-Control-Allow-Methods: OPTIONS,POST,GET",
+                    "Access-Control-Allow-Headers: X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network",
+                    "Access-Control-Max-Age: 2592000",
+                ],
+                "preflight must use the fixed Warp 10 policy for {path}"
+            );
+            assert!(response.contains("Content-Length: 0\r\nConnection: close\r\n"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn options_ignores_request_bodies_and_content_encodings() -> Result<(), Box<dyn Error>> {
+    for content_headers in [
+        "Content-Encoding: gzip\r\n",
+        "Content-Encoding: br\r\n",
+        "Content-Type: application/gzip\r\n",
+    ] {
+        let request = format!(
+            "OPTIONS /api/v0/exec HTTP/1.1\r\nHost: x\r\n{content_headers}Content-Length: 5\r\n\r\n1 2 +"
+        );
+        let response = exchange(request.as_bytes())?;
+        assert_eq!(response_parts(&response)?, ("HTTP/1.1 200 OK", ""));
+        assert!(!response.contains("X-Warp10-Ops:"), "{response}");
+    }
+    Ok(())
+}
+
+#[test]
+fn options_rejects_invalid_or_ambiguous_framing() -> Result<(), Box<dyn Error>> {
+    for (headers, expected_status) in [
+        (
+            "Content-Length: not-a-number\r\n",
+            "HTTP/1.1 400 Bad Request",
+        ),
+        ("Content-Length: +1\r\n", "HTTP/1.1 400 Bad Request"),
+        (
+            "Content-Length: 0\r\ncontent-length: 0\r\n",
+            "HTTP/1.1 400 Bad Request",
+        ),
+        (
+            "Content-Length: 0\r\nContent-Length: 1\r\n",
+            "HTTP/1.1 400 Bad Request",
+        ),
+        ("Content-Length : 0\r\n", "HTTP/1.1 400 Bad Request"),
+        ("X-Invalid: bad\0value\r\n", "HTTP/1.1 400 Bad Request"),
+        (
+            "Content-Length: 67108865\r\n",
+            "HTTP/1.1 413 Payload Too Large",
+        ),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            "HTTP/1.1 411 Length Required",
+        ),
+        (
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "HTTP/1.1 411 Length Required",
+        ),
+        (
+            "Transfer-Encoding: identity\r\nContent-Length: 0\r\n",
+            "HTTP/1.1 411 Length Required",
+        ),
+    ] {
+        let request = format!("OPTIONS /api/v0/exec HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+        let response = exchange(request.as_bytes())?;
+        assert_eq!(response_parts(&response)?.0, expected_status, "{headers:?}");
+        assert!(
+            !response.contains("Access-Control-Allow-Origin:"),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn non_options_routing_is_unchanged_by_preflight_headers() -> Result<(), Box<dyn Error>> {
+    for (method, path, expected_status, expected_body) in [
+        ("GET", "/api/v0/check", "HTTP/1.1 200 OK", ""),
+        ("GET", "/health", "HTTP/1.1 200 OK", "ok"),
+        ("GET", "/missing", "HTTP/1.1 404 Not Found", "not found"),
+        (
+            "GET",
+            "/api/v0/exec",
+            "HTTP/1.1 405 Method Not Allowed",
+            "method not allowed",
+        ),
+        ("options", "/missing", "HTTP/1.1 404 Not Found", "not found"),
+    ] {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nOrigin: https://example.org\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+        );
+        let response = exchange(request.as_bytes())?;
+        assert_eq!(response_parts(&response)?, (expected_status, expected_body));
+        assert!(
+            !response.contains("Access-Control-Allow-Methods:"),
+            "{response}"
+        );
+    }
     Ok(())
 }
 

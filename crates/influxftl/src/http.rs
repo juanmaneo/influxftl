@@ -253,12 +253,39 @@ fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Requ
     })
 }
 
+enum IncomingRequest {
+    Options,
+    Routed(Request),
+}
+
 /// Authenticate execution requests from their head before reading or decoding the body.
 fn read_request(
     reader: &mut dyn BufRead,
     host_config: &HostConfig,
-) -> Result<Request, ReadFailure> {
+) -> Result<IncomingRequest, ReadFailure> {
     let head = read_request_head(reader)?;
+    if head.method == "OPTIONS" {
+        // The body is not consumed and the connection is closed, so reject ambiguous framing.
+        let mut has_length = false;
+        for (name, value) in &head.headers {
+            if !valid_header_name(name) || !valid_header_content(value) {
+                return Err(Rejection::Malformed.into());
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(Rejection::Chunked.into());
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                if has_length
+                    || value.is_empty()
+                    || !value.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(Rejection::Malformed.into());
+                }
+                has_length = true;
+            }
+        }
+        return Ok(IncomingRequest::Options);
+    }
     let target_path = path_without_query(&head.path);
     if let Some(expected_token) = host_config.http_bearer_token()
         && is_exec_target(target_path)
@@ -266,7 +293,7 @@ fn read_request(
     {
         return Err(Rejection::Unauthorized.into());
     }
-    read_request_body(reader, head)
+    read_request_body(reader, head).map(IncomingRequest::Routed)
 }
 
 /// An answer: the status, the headers and the body.
@@ -571,6 +598,32 @@ fn is_exec_target(target_path: &str) -> bool {
     target_path == EXEC_PATH || target_path.starts_with("/api/v0/exec/")
 }
 
+/// The fixed Warp 10 preflight response, independent of the target and request headers.
+fn options_response() -> Response {
+    Response {
+        status: 200,
+        reason: "OK",
+        headers: vec![
+            ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
+            (
+                "Access-Control-Allow-Private-Network".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "Access-Control-Allow-Methods".to_owned(),
+                "OPTIONS,POST,GET".to_owned(),
+            ),
+            (
+                "Access-Control-Allow-Headers".to_owned(),
+                "X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network"
+                    .to_owned(),
+            ),
+            ("Access-Control-Max-Age".to_owned(), "2592000".to_owned()),
+        ],
+        body: Vec::new(),
+    }
+}
+
 /// The answer to a request.
 fn route(
     request: &Request,
@@ -611,28 +664,6 @@ fn route(
         );
     }
     match (request.method.as_str(), target_path) {
-        ("OPTIONS", "/api/v0/check") => Ok(Response {
-            status: 200,
-            reason: "OK",
-            headers: vec![
-                ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
-                (
-                    "Access-Control-Allow-Private-Network".to_owned(),
-                    "true".to_owned(),
-                ),
-                (
-                    "Access-Control-Allow-Methods".to_owned(),
-                    "OPTIONS,POST,GET".to_owned(),
-                ),
-                (
-                    "Access-Control-Allow-Headers".to_owned(),
-                    "X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network"
-                        .to_owned(),
-                ),
-                ("Access-Control-Max-Age".to_owned(), "2592000".to_owned()),
-            ],
-            body: Vec::new(),
-        }),
         (_, "/api/v0/check") => Ok(Response {
             status: 200,
             reason: "OK",
@@ -669,7 +700,8 @@ fn handle_configured(
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => rejection_response(&rejection),
-        Ok(request) => route(&request, datastore, host_config)
+        Ok(IncomingRequest::Options) => options_response(),
+        Ok(IncomingRequest::Routed(request)) => route(&request, datastore, host_config)
             .unwrap_or_else(|rejection| rejection_response(&rejection)),
     };
     response.write_to(connection)
