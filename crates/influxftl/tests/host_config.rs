@@ -14,7 +14,10 @@ use influxftl::host::{
     METASETS_KEY_VARIABLE,
 };
 use influxftl::{HostConfig, HostConfigError};
-use warpscript::secure_script::AES_SECURE_SCRIPTS_PROPERTY;
+use warpscript::secure_script::{
+    AES_SCRIPTS_PROPERTY, AES_SECURE_SCRIPTS_PROPERTY, WarpSecureCodec,
+};
+use warpscript::stack::SecureCodec;
 
 const METASETS_TEST_VECTOR: &str = "hex:000102030405060708090a0b0c0d0e0f";
 
@@ -192,7 +195,7 @@ fn host_config_reports_typed_validation_errors() {
 #[test]
 fn secure_script_key_configuration_is_validated() {
     let valid_config =
-        format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
+        format!(r#"{{"{AES_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
     let host_config = HostConfig::from_lookup(&|name| {
         (name == CONFIG_VARIABLE).then(|| OsString::from(&valid_config))
     })
@@ -207,7 +210,7 @@ fn secure_script_key_configuration_is_validated() {
         "debug output must not expose secure-script AES key material"
     );
 
-    let invalid_config = format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:01"}}"#);
+    let invalid_config = format!(r#"{{"{AES_SCRIPTS_PROPERTY}":"hex:01"}}"#);
     let error = HostConfig::from_lookup(&|name| {
         (name == CONFIG_VARIABLE).then(|| OsString::from(&invalid_config))
     })
@@ -218,15 +221,154 @@ fn secure_script_key_configuration_is_validated() {
     );
     assert_eq!(
         error.to_string(),
-        "warp.aes.securescripts is invalid: secure-script AES key must be 128, 192 or 256 bits (got 1 bytes)"
+        "warp.aes.scripts or legacy warp.aes.securescripts is invalid: secure-script AES key must be 128, 192 or 256 bits (got 1 bytes)"
     );
     assert!(error.source().is_some());
 }
 
 #[test]
-fn secure_script_codec_reaches_cli_and_http_stacks() -> Result<(), Box<dyn Error>> {
+fn legacy_secure_script_property_still_installs_the_codec() -> Result<(), Box<dyn Error>> {
     let config =
-        format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
+        format!(r#"{{"{AES_SECURE_SCRIPTS_PROPERTY}":"base64:AAECAwQFBgcICQoLDA0ODw=="}}"#);
+    let host = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from(&config))
+    })?;
+    let codec = WarpSecureCodec::from_key(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?;
+    let encoded = codec.secure("logical", "4 5 +")?;
+    let result =
+        influxftl::exec::execute_with_config(&format!("'{encoded}' EVALSECURE"), None, &host)?;
+    assert_eq!(
+        result.json, "[9]",
+        "the legacy alias should install its codec"
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_secure_script_property_takes_precedence() -> Result<(), Box<dyn Error>> {
+    let canonical_key = "hex:000102030405060708090a0b0c0d0e0f";
+    let legacy_key = "hex:00000000000000000000000000000000";
+    let config = format!(
+        r#"{{"{AES_SCRIPTS_PROPERTY}":"{canonical_key}","{AES_SECURE_SCRIPTS_PROPERTY}":"{legacy_key}"}}"#
+    );
+    let host = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from(&config))
+    })?;
+    let canonical_codec = WarpSecureCodec::from_config_value(canonical_key)?;
+    let legacy_codec = WarpSecureCodec::from_config_value(legacy_key)?;
+    let canonical_script = canonical_codec.secure("logical", "4 5 +")?;
+    let legacy_script = legacy_codec.secure("logical", "4 5 +")?;
+
+    let result = influxftl::exec::execute_with_config(
+        &format!("'{canonical_script}' EVALSECURE"),
+        None,
+        &host,
+    )?;
+    assert_eq!(result.json, "[9]", "the canonical key should be used");
+    assert!(
+        influxftl::exec::execute_with_config(
+            &format!("'{legacy_script}' EVALSECURE"),
+            None,
+            &host,
+        )
+        .is_err(),
+        "the legacy key must not override the canonical key"
+    );
+    let debug = format!("{host:?}");
+    assert!(
+        !debug.contains(canonical_key),
+        "debug must redact the canonical key"
+    );
+    assert!(
+        !debug.contains(legacy_key),
+        "debug must redact the legacy key"
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_key_does_not_fall_back_to_legacy_when_invalid() {
+    for invalid in ["", "hex:01"] {
+        let config = format!(
+            r#"{{"{AES_SCRIPTS_PROPERTY}":"{invalid}","{AES_SECURE_SCRIPTS_PROPERTY}":"hex:00000000000000000000000000000000"}}"#
+        );
+        let error = HostConfig::from_lookup(&|name| {
+            (name == CONFIG_VARIABLE).then(|| OsString::from(&config))
+        })
+        .expect_err("an invalid canonical key must not fall back to the legacy key");
+        assert!(
+            matches!(error, HostConfigError::InvalidSecureScriptKey(_)),
+            "the selected invalid key should produce a typed error"
+        );
+    }
+}
+
+#[test]
+fn unused_legacy_key_is_not_validated() -> Result<(), Box<dyn Error>> {
+    let config = format!(
+        r#"{{"{AES_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f","{AES_SECURE_SCRIPTS_PROPERTY}":"invalid"}}"#
+    );
+    let host = HostConfig::from_lookup(&|name| {
+        (name == CONFIG_VARIABLE).then(|| OsString::from(&config))
+    })?;
+    let result = influxftl::exec::execute_with_config(
+        "'logical' SECUREKEY '4 5 +' SECURE EVALSECURE",
+        None,
+        &host,
+    )?;
+    assert_eq!(
+        result.json, "[9]",
+        "an unused invalid alias must not prevent execution"
+    );
+    Ok(())
+}
+
+#[test]
+fn selected_secure_script_key_errors_are_typed_and_redacted() {
+    for property in [AES_SCRIPTS_PROPERTY, AES_SECURE_SCRIPTS_PROPERTY] {
+        for key in [
+            "raw:private-test-value",
+            "hex:private-test-value",
+            "base64:private-test-value",
+            "hex:01",
+        ] {
+            let config = format!(r#"{{"{property}":"{key}"}}"#);
+            let error = HostConfig::from_lookup(&|name| {
+                (name == CONFIG_VARIABLE).then(|| OsString::from(&config))
+            })
+            .expect_err("a selected invalid secure-script key must be rejected");
+            assert!(
+                matches!(&error, HostConfigError::InvalidSecureScriptKey(_)),
+                "invalid keys should retain their typed cause"
+            );
+            assert!(
+                !error.to_string().contains(key),
+                "display must redact the key"
+            );
+            assert!(
+                !format!("{error:?}").contains(key),
+                "debug must redact the key"
+            );
+            assert!(
+                error.source().is_some(),
+                "the key error should retain its cause"
+            );
+        }
+    }
+}
+
+#[test]
+fn secure_scripts_are_disabled_without_a_key() {
+    let host = HostConfig::from_lookup(&|_| None).expect("an empty host config should be valid");
+    assert!(
+        influxftl::exec::execute_with_config("'1' SECURE", None, &host).is_err(),
+        "SECURE should fail when neither property is configured"
+    );
+}
+
+#[test]
+fn secure_script_codec_reaches_cli_and_http_stacks() -> Result<(), Box<dyn Error>> {
+    let config = format!(r#"{{"{AES_SCRIPTS_PROPERTY}":"hex:000102030405060708090a0b0c0d0e0f"}}"#);
     let script = "'logical' SECUREKEY '4 5 +' SECURE EVALSECURE";
     let cli_result = binary()
         .env(CONFIG_VARIABLE, &config)

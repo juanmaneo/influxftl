@@ -114,8 +114,10 @@ The binary reads these once, at startup.
 Secure scripts (`SECURE`, `UNSECURE`, `EVALSECURE`) need an AES key in `INFLUXFTL_CONFIG`. Without one, they fail:
 
 ```sh
-INFLUXFTL_CONFIG='{"warp.aes.securescripts":"hex:<32, 48 or 64 hex digits>"}'
+INFLUXFTL_CONFIG='{"warp.aes.scripts":"hex:<32, 48 or 64 hex digits>"}'
 ```
+
+The key may also be `base64:` encoded. `warp.aes.securescripts` is accepted as a legacy alias, used only when `warp.aes.scripts` is absent. An invalid selected key stops startup.
 
 ### Security
 

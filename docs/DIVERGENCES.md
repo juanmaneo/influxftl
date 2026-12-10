@@ -31,14 +31,18 @@ is a configuration choice in Warp 10; here it is the fixed default. A deployment
 
 ## 2. Security scripts (`SECURE` / `UNSECURE` / `EVALSECURE`)
 
-Warp 10 encrypts secure scripts with the instance's `warp.aes.securescripts` AES key, serialising
-them with Compact Thrift, using GZIP only when it reduces the payload, wrapping with AES, and
-encoding the result as OPB64. The Rust `WarpSecureCodec` implements this format and the host
-installs it when `warp.aes.securescripts` is configured in `INFLUXFTL_CONFIG` (`hex:` or
-`base64:` encoded 128-, 192- or 256-bit key). `SECUREKEY` is stored inside the encrypted payload
-and checked by `UNSECURE`.
+Warp 10 encrypts secure scripts with the instance's AES key (configuration property
+`warp.aes.scripts`, stored in its keystore as `warp.aes.securescripts`), serialising them with
+Compact Thrift, using GZIP only when it reduces the payload, wrapping with AES, and encoding the
+result as OPB64. The Rust `WarpSecureCodec` implements this format and the host installs it when
+`warp.aes.scripts` is configured in `INFLUXFTL_CONFIG` (`hex:` or `base64:` encoded 128-, 192- or
+256-bit key). `SECUREKEY` is stored inside the encrypted payload and checked by `UNSECURE`.
 
-Without that property, the host does not install a codec, so `SECURE` / `UNSECURE` / `EVALSECURE`
+The name `warp.aes.securescripts` is accepted as a legacy influxftl alias, used only when
+`warp.aes.scripts` is absent; an invalid `warp.aes.scripts` is rejected without falling back to it.
+Warp 10 itself does not read that name from its configuration.
+
+Without either property, the host does not install a codec, so `SECURE` / `UNSECURE` / `EVALSECURE`
 fail with `Missing secure script encryption key.` A custom `SecureCodec` can still be installed
 when embedding the `warpscript` crate, but its format is interoperable with Warp 10 only if the
 custom implementation follows the same wire protocol.

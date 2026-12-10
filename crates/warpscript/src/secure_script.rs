@@ -16,9 +16,14 @@ use crate::stack::{SecureCodec, SecureScript};
 use crate::thrift::{SecureScriptPayload, deserialize_secure_script, serialize_secure_script};
 
 /// Warp 10 configuration property containing the AES key used to wrap secure scripts.
+pub const AES_SCRIPTS_PROPERTY: &str = "warp.aes.scripts";
+
+/// Legacy influxftl alias for [`AES_SCRIPTS_PROPERTY`].
+///
+/// Hosts should prefer the Warp 10 property when both are configured.
 pub const AES_SECURE_SCRIPTS_PROPERTY: &str = "warp.aes.securescripts";
 
-/// An invalid `warp.aes.securescripts` property.
+/// An invalid secure-script AES key configuration value.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SecureScriptKeyError {
@@ -41,7 +46,7 @@ pub enum SecureScriptKeyError {
 
 /// A Warp 10-compatible Compact-Thrift/GZIP/AES/OPB64 secure-script codec.
 ///
-/// The AES key is the wrapping key configured by `warp.aes.securescripts`; the logical key in
+/// The AES key is the wrapping key configured by `warp.aes.scripts`; the logical key in
 /// `SECUREKEY` is stored separately in the encrypted payload.
 pub struct WarpSecureCodec {
     kek: Kek,

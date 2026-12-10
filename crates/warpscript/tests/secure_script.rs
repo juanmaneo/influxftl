@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use warpscript::encoding::{hex_decode, opb64_decode, opb64_encode};
 use warpscript::secure_script::{
-    AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
+    AES_SCRIPTS_PROPERTY, AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
 };
 use warpscript::stack::{SecureCodec, SecureScript};
 use warpscript::thrift::{SecureScriptPayload, deserialize_secure_script};
@@ -202,7 +202,11 @@ fn rejects_malformed_compact_thrift_payloads() {
 #[test]
 fn secure_script_configuration_property_name_is_stable() {
     assert_eq!(
+        AES_SCRIPTS_PROPERTY, "warp.aes.scripts",
+        "the canonical property should match Warp 10"
+    );
+    assert_eq!(
         AES_SECURE_SCRIPTS_PROPERTY, "warp.aes.securescripts",
-        "the codec should use Warp 10's secure-script AES property"
+        "the existing public constant should retain the legacy property name"
     );
 }

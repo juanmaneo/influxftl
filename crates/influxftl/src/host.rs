@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use warpscript::secure_script::{
-    AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
+    AES_SCRIPTS_PROPERTY, AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
 };
 use warpscript::stack::{CAPABILITIES_PREFIX, SecureCodec, Stack, TokenResolver};
 
@@ -66,7 +66,7 @@ pub enum HostConfigError {
         attribute: String,
     },
     /// The secure-script AES key is malformed or has an unsupported length.
-    #[error("warp.aes.securescripts is invalid: {0}")]
+    #[error("warp.aes.scripts or legacy warp.aes.securescripts is invalid: {0}")]
     InvalidSecureScriptKey(#[source] SecureScriptKeyError),
 }
 
@@ -75,8 +75,8 @@ pub enum HostConfigError {
 /// Capabilities and configuration values are copied to every new script stack. The token map is
 /// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens. The
 /// optional HTTP bearer credential is for endpoint authentication only and is never installed
-/// as a script capability. When `warp.aes.securescripts` is configured, its validated codec is
-/// shared by the stacks.
+/// as a script capability. When `warp.aes.scripts` or its legacy alias is configured, its
+/// validated codec is shared by the stacks.
 #[derive(Clone, Default)]
 pub struct HostConfig {
     capabilities: IndexMap<String, String>,
@@ -110,8 +110,10 @@ impl HostConfig {
     ///
     /// The JSON variables must be objects whose values are strings. The dedicated metaset-key
     /// variable overrides `warp.aes.metasets` in [`CONFIG_VARIABLE`]. When
-    /// `warp.aes.securescripts` is present in [`CONFIG_VARIABLE`], its `hex:` or `base64:` AES key
-    /// is validated and a secure-script codec is installed on each stack.
+    /// `warp.aes.scripts` is present in [`CONFIG_VARIABLE`], its `hex:` or `base64:` AES key is
+    /// validated and a secure-script codec is installed on each stack. The legacy
+    /// `warp.aes.securescripts` alias is used only when `warp.aes.scripts` is absent; an invalid
+    /// canonical value is rejected rather than falling back to the alias.
     ///
     /// # Errors
     ///
@@ -125,7 +127,10 @@ impl HostConfig {
         if let Some(metasets_key_value) = metasets_key {
             properties.insert("warp.aes.metasets".to_owned(), metasets_key_value);
         }
-        let secure_codec = match properties.get(AES_SECURE_SCRIPTS_PROPERTY) {
+        let secure_codec = match properties
+            .get(AES_SCRIPTS_PROPERTY)
+            .or_else(|| properties.get(AES_SECURE_SCRIPTS_PROPERTY))
+        {
             Some(configured_key) => {
                 let codec = WarpSecureCodec::from_config_value(configured_key)
                     .map_err(HostConfigError::InvalidSecureScriptKey)?;
