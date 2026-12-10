@@ -863,7 +863,8 @@ fn type_of_value(value: &Value) -> Option<Type> {
     }
 }
 
-/// The series of an encoder, one for each type of value it holds (a series has a single type).
+/// Consecutive same-type runs of an encoder (a series has a single type).
+/// Keep decoder order so the last value at a tick wins, even when its type changes.
 fn encoder_series(encoder: &GtsEncoder) -> Result<Vec<GeoTimeSerie>> {
     let mut series: Vec<GeoTimeSerie> = Vec::new();
     for (tick, location, elevation, value) in super::gts::decoded(encoder)? {
@@ -872,9 +873,9 @@ fn encoder_series(encoder: &GtsEncoder) -> Result<Vec<GeoTimeSerie>> {
             // A delete marker holds no value.
             continue;
         };
-        let position = match series.iter().position(|gts| gts.type_of() == value_type) {
-            Some(position) => position,
-            None => {
+        let position = match series.last() {
+            Some(gts) if gts.type_of() == value_type => series.len() - 1,
+            _ => {
                 let mut gts = GeoTimeSerie::new();
                 gts.metadata = encoder.metadata.clone();
                 series.push(gts);

@@ -23,6 +23,31 @@ process: a script, or a `serve`). `InfluxDatastore` (`crates/influxftl/src/influ
 on InfluxDB 3 (`INFLUXFTL_DATASTORE=influxdb3`, next section). A script without a datastore
 fails with `<FUNCTION> needs a datastore, and none is connected to this runtime.`
 
+### Encoder update order
+
+`UPDATE` preserves the decoder order of points within each encoder, including repeated ticks.
+Because the host contract accepts single-type GTS, the adapter splits encoders into consecutive
+same-type runs, not one global group per type. Thus `LONG → STRING → LONG` at the same tick
+writes the final `LONG` last, together with its location and elevation. Type-filtered reads of
+`MemoryDatastore` cannot recover values that have been replaced.
+
+This was checked against the upstream **3.5.0 tag** by source inspection:
+
+- [`UPDATE.java`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/script/functions/UPDATE.java)
+  calls `GTSHelper.dump` for each encoder.
+- [`GTSHelper.dump`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/continuum/gts/GTSHelper.java)
+  emits points in `decoder.next()` order, without grouping by type.
+- [`StandaloneStoreClient.store`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/standalone/StandaloneStoreClient.java)
+  builds keys from class ID, labels ID and timestamp, and puts values into the write batch in
+  decoder order. Type is not part of the key, so later points at the same tick replace earlier ones.
+
+`crates/warpscript/tests/update_order.rs` exercises public `UPDATE` and fetch APIs on
+`MemoryDatastore`: all 16 ordered pairs of LONG, DOUBLE, BOOLEAN and STRING in an A-B-A
+sequence (including same-type duplicates), winning position data and metadata, type-filtered
+reads, interleaved ticks, multiple encoders, and subsequent update calls. The old global grouping
+fails all three tests. This is not a live Warp 10 oracle or InfluxDB 3 Core check; Core's physical
+replacement behavior remains a P2/P3 validation task.
+
 ## InfluxDB 3
 
 ### Connecting
