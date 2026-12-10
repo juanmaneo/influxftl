@@ -9,12 +9,12 @@
 //! host installs defaults with [`Stack::install_default_capabilities`]; token grants are merged
 //! into the same effective map without overriding existing capabilities.
 
-use indexmap::IndexMap;
-
 use super::Entry;
 use super::args::fail;
 use crate::error::Result;
 use crate::error::platform::PlatformError;
+use crate::functions::stringformat::{hash_code, java_value_order};
+use crate::hash_order_map::HashOrderMap;
 use crate::stack::{CAPABILITIES_PREFIX, Stack};
 use crate::value::Value;
 
@@ -51,22 +51,29 @@ fn capget(stack: &mut Stack) -> Result<()> {
 /// no capability at all was granted, like a stack without a `Capabilities` object).
 fn capabilities_map(stack: &Stack, names: &[Value]) -> Value {
     let granted = stack.capabilities();
-    let mut map = IndexMap::new();
+    let mut map = HashOrderMap::new().with_order(java_value_order);
     if names.is_empty() {
         for (name, value) in granted {
-            map.insert(Value::from(name.as_str()), Value::from(value.as_str()));
+            let key = Value::from(name.as_str());
+            map.put(hash_code(&key), key, Value::from(value.as_str()));
         }
     } else if !granted.is_empty() {
         for name in names {
             if let Value::String(name) = name {
+                let key = Value::String(name.clone());
                 let value = granted
                     .get(&**name)
                     .map_or(Value::Null, |v| Value::from(v.as_str()));
-                map.insert(Value::String(name.clone()), value);
+                map.put(hash_code(&key), key, value);
             }
         }
     }
-    Value::map(map)
+    Value::map(
+        map.into_entries()
+            .into_iter()
+            .map(|(_, key, value)| (key, value))
+            .collect(),
+    )
 }
 
 /// `CAPCHECK`: whether a capability is granted.

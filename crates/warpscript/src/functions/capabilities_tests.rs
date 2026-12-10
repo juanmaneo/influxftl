@@ -38,6 +38,31 @@ fn map(entries: &[(&str, Value)]) -> Value {
     )
 }
 
+fn map_keys(value: Value) -> Vec<String> {
+    let Value::Map(map) = value else {
+        panic!("not a map");
+    };
+    map.borrow()
+        .keys()
+        .map(|key| {
+            key.as_str()
+                .expect("capability map keys should be strings")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn capget_maps_follow_java_hashmap_iteration_order() {
+    let mut stack = granted(&[("z", "3"), ("b", "2"), ("a", "1")]);
+    let expected = vec!["a".to_owned(), "b".to_owned(), "z".to_owned()];
+    assert_eq!(map_keys(run(&mut stack, "NULL CAPGET")), expected);
+    assert_eq!(
+        map_keys(run(&mut stack, "[ 'b' 'z' 'a' ] CAPGET")),
+        expected
+    );
+}
+
 #[test]
 fn capget_and_capcheck() {
     let mut stack = granted(&[("a", "1"), ("b", "two")]);
