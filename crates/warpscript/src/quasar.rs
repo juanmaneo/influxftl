@@ -389,7 +389,9 @@ impl TokenRevocationList {
     }
 
     fn add_entries(&mut self, text: &str) -> std::result::Result<(), TrlError> {
-        for (index, raw) in text.lines().enumerate() {
+        // Java BufferedReader recognizes bare CR as well as LF and CRLF.
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        for (index, raw) in normalized.lines().enumerate() {
             let line = index + 1;
             let entry = raw.trim_matches(|character: char| character <= ' ');
             if entry.is_empty() || entry.starts_with('#') {

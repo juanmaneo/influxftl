@@ -102,6 +102,31 @@ fn directory_trl_selection_and_loading() -> TestResult {
 }
 
 #[test]
+fn directory_trl_accepts_java_line_endings() -> TestResult {
+    let dir = scratch_dir("line-endings")?;
+    std::fs::write(
+        dir.join("a.full.1-0123456789abcdef0123456789abcdef.trl"),
+        "# comment\r+first\r\n+second\n+third\r",
+    )?;
+    let list = TokenRevocationList::load_directory(&dir, &SIP)?;
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut token = write_record();
+    token.expiry_timestamp = i64::MAX;
+    for app in ["first", "second", "third"] {
+        token.app_name = app.into();
+        assert!(matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&token)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ));
+    }
+    assert!(matches!(
+        TokenRevocationList::parse("# comment\r+first\rbad", &SIP),
+        Err(TrlError::TokenHashLength { line: 3, length: 3 })
+    ));
+    Ok(())
+}
+
+#[test]
 fn directory_trl_errors_are_not_silenced() -> TestResult {
     let dir = scratch_dir("errors")?;
     assert!(TokenRevocationList::load_directory(&dir, &SIP).is_err());
