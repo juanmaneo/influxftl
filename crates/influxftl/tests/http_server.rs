@@ -711,6 +711,50 @@ fn serve_connections_handles_an_accepted_stream() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
+fn accepted_streams_receive_read_and_write_timeouts() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let (stream, _) = listener.accept()?;
+    let observed = stream.try_clone()?;
+    client.write_all(b"GET /health HTTP/1.1\r\n\r\n")?;
+    let mut connections = vec![Ok(stream)].into_iter();
+    http::serve_connections(&mut connections, None, None)?;
+    assert_eq!(observed.read_timeout()?, Some(Duration::from_secs(30)));
+    assert_eq!(observed.write_timeout()?, Some(Duration::from_secs(30)));
+    Ok(())
+}
+
+#[test]
+fn accept_error_waits_for_started_workers_and_preserves_error() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(READ_TIMEOUT))?;
+    let (stream, _) = listener.accept()?;
+    let server = thread::spawn(move || {
+        let failure = io::Error::new(io::ErrorKind::ConnectionAborted, "accept failed");
+        let mut connections = vec![Ok(stream), Err(failure)].into_iter();
+        http::serve_connections(&mut connections, None, None)
+    });
+    thread::sleep(Duration::from_millis(200));
+    let finished_early = server.is_finished();
+    client.write_all(b"GET /health HTTP/1.1\r\n\r\n")?;
+    let mut response = String::new();
+    let response_result = client.read_to_string(&mut response);
+    drop(client);
+    let result = server.join().map_err(|_| ServerThreadPanicked)?;
+    assert!(
+        !finished_early,
+        "the server must wait for the started worker before returning the accept error"
+    );
+    response_result?;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    let error = result.expect_err("accept error must be returned");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(error.to_string(), "accept failed");
+    Ok(())
+}
+
+#[test]
 fn an_accept_error_stops_serve_connections() {
     let failure = io::Error::new(io::ErrorKind::ConnectionAborted, "aborted");
     let mut connections = vec![Err(failure)].into_iter();

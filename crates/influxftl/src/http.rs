@@ -14,7 +14,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use flate2::read::MultiGzDecoder;
 use indexmap::IndexMap;
@@ -32,6 +32,9 @@ const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The execution endpoint and the prefix before path parameters.
 const EXEC_PATH: &str = "/api/v0/exec";
+/// Read and write inactivity limit of an accepted connection: it bounds a stalled client, not the
+/// length of an active transfer.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A connection: something to read a request from and to write the answer to.
 pub trait Duplex: Read + Write {}
@@ -743,7 +746,8 @@ fn rejection_response(rejection: &Rejection) -> Response {
 ///
 /// # Errors
 ///
-/// The listener failed to accept a connection.
+/// Accepting a connection, configuring its timeouts, or spawning a worker failed, or a worker
+/// panicked.
 pub fn serve(
     listener: &TcpListener,
     limit: Option<usize>,
@@ -758,7 +762,8 @@ pub fn serve(
 ///
 /// # Errors
 ///
-/// The listener failed to accept a connection, or a non-loopback listener has no bearer token.
+/// Accepting a connection, configuring its timeouts, or spawning a worker failed, a worker
+/// panicked, or a non-loopback listener has no bearer token.
 pub fn serve_with_config(
     listener: &TcpListener,
     limit: Option<usize>,
@@ -788,7 +793,8 @@ pub(crate) fn validate_listener(
 ///
 /// # Errors
 ///
-/// A connection that could not be accepted.
+/// Accepting a connection, configuring its timeouts, or spawning a worker failed, or a worker
+/// panicked.
 pub fn serve_connections(
     connections: &mut dyn Iterator<Item = io::Result<TcpStream>>,
     limit: Option<usize>,
@@ -805,25 +811,41 @@ fn serve_connections_configured(
 ) -> io::Result<()> {
     let shared_config = Arc::new(host_config.clone());
     let mut handlers = Vec::new();
-    for (served, accepted) in connections.enumerate() {
-        let mut connection = accepted?;
-        let worker_datastore = datastore.cloned();
-        let worker_config = Arc::clone(&shared_config);
-        handlers.push(thread::spawn(move || {
-            // A client that goes away is not the concern of the server.
-            if let Err(err) = handle_configured(&mut connection, worker_datastore, &worker_config) {
-                eprintln!("influxftl: {err}");
+    let result = (|| -> io::Result<()> {
+        for (served, accepted) in connections.enumerate() {
+            let mut connection = accepted?;
+            connection.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+            connection.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+            let worker_datastore = datastore.cloned();
+            let worker_config = Arc::clone(&shared_config);
+            handlers.push(thread::Builder::new().spawn(move || {
+                // A client that goes away is not the concern of the server.
+                if let Err(err) =
+                    handle_configured(&mut connection, worker_datastore, &worker_config)
+                {
+                    eprintln!("influxftl: {err}");
+                }
+            })?);
+            if limit.is_some_and(|limit| served + 1 >= limit) {
+                break;
             }
-        }));
-        if limit.is_some_and(|limit| served + 1 >= limit) {
-            break;
+        }
+        Ok(())
+    })();
+    let mut worker_panicked = false;
+    for handler in handlers {
+        if handler.join().is_err() {
+            worker_panicked = true;
         }
     }
-    for handler in handlers {
-        // A handler that panicked has already reported on stderr.
-        drop(handler.join());
+    if worker_panicked {
+        if result.is_err() {
+            eprintln!("influxftl: HTTP worker panicked while handling a server error");
+        } else {
+            return Err(io::Error::other("HTTP worker panicked"));
+        }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

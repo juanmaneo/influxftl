@@ -59,7 +59,7 @@ cargo run -p influxftl -- serve
 curl --data-binary "40 2 +" http://127.0.0.1:8080/api/v0/exec    # [42]
 ```
 
-`POST /api/v0/exec` answers `200` with the stack as JSON, top first, and the `X-Warp10-Elapsed` and `X-Warp10-Ops` headers. A failing script answers `500` with `X-Warp10-Error-Line` and `X-Warp10-Error-Message`, as in Warp 10. A path parameter `/api/v0/exec/<symbol>=<url-encoded script>` stores the script's single result in `<symbol>` before the body runs.
+`POST /api/v0/exec` answers `200` with the stack as JSON, top first, and the `X-Warp10-Elapsed` and `X-Warp10-Ops` headers. A failing script answers `500` with `X-Warp10-Error-Line` and `X-Warp10-Error-Message`, as in Warp 10. A path parameter `/api/v0/exec/<symbol>=<url-encoded script>` stores the script's single result in `<symbol>` before the body runs. Each accepted HTTP connection has a 30-second read and write inactivity timeout; a stalled client is disconnected, while active transfers may continue beyond 30 seconds.
 
 Other commands: `functions` (registered functions), `help`, `version`.
 
