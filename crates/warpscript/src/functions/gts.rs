@@ -16,8 +16,10 @@ use crate::encoder::{
 };
 use crate::error::series::SeriesError;
 use crate::error::{Class, Error, Result};
+use crate::functions::stringformat::{hash_code, java_value_order};
 use crate::geoxp;
 use crate::gts::{GeoTimeSerie, Gts, Metadata, NO_ELEVATION, NO_LOCATION};
+use crate::hash_order_map::HashOrderMap;
 use crate::position::position;
 use crate::stack::Stack;
 use crate::thrift::serialize_wrapper;
@@ -511,8 +513,27 @@ fn metadata_map(stack: &mut Stack, name: &str, attributes: bool) -> Result<()> {
         } else {
             &metadata.labels
         };
-        map.iter()
-            .map(|(k, v)| (Value::from(k.as_str()), Value::from(v.as_str())))
+        // Warp 10 uses a size-preallocated copy for `LABELS`, but default table iteration for
+        // `ATTRIBUTES`; the two orders can differ for colliding buckets.
+        let entries: Vec<_> = map
+            .iter()
+            .map(|(key, value)| {
+                let key = Value::from(key.as_str());
+                (hash_code(&key), key, Value::from(value.as_str()))
+            })
+            .collect();
+        let mut ordered = HashOrderMap::new().with_order(java_value_order);
+        if attributes {
+            for (hash, key, value) in entries {
+                ordered.put(hash, key, value);
+            }
+        } else {
+            ordered.put_all(entries);
+        }
+        ordered
+            .into_entries()
+            .into_iter()
+            .map(|(_, key, value)| (key, value))
             .collect()
     })?;
     stack.push(Value::map(entries));

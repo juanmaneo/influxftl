@@ -561,10 +561,11 @@ iterative quicksort of Warp 10 (so that datapoints sharing a tick come out in th
 unstable, order), `GeoTimeSerie.toString` and `dump` (`TOSTRING`), and the JSON form of
 `GeoTimeSerieSerializer`. The differences:
 
-- **Labels and attributes keep their insertion order.** Warp 10 stores them in `HashMap`s,
-  so `LABELS`, `->JSON`, `TOSTRING` and `SNAPSHOT` list them in Java's hash bucket order;
-  here they come out in the order they were set. Scripts that depend on the Java order of
-  more than one label see a different (but deterministic) order.
+- **`LABELS` and `ATTRIBUTES` return Java-style hash order.** `LABELS` is modeled with the
+  size-preallocated table of `new HashMap<>(map)`; `ATTRIBUTES` uses a default-capacity table.
+  Persistent metadata-map capacity and tree-bin history are not retained. `->JSON`, `TOSTRING`
+  and `SNAPSHOT` still list labels and attributes in insertion order here, while Warp 10 lists
+  them in the current metadata `HashMap` order.
 - **Counters** (`COUNTER`) are accepted as values by `ADDVALUE` / `SETVALUE` and ignored,
   fixing the type of an untyped series to `BOOLEAN`: this is what `GTSHelper.setValue` does
   with a Java `AtomicLong`. As elsewhere (§15) they are not numbers for the tick, latitude,

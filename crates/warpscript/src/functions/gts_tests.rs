@@ -362,6 +362,20 @@ fn relabel_and_labels() {
         "NEWGTS { 'a' '1' 'b' '2' } RELABEL { 'a' '' 'c' '3' 'd' NULL } RELABEL LABELS",
         string_map(&[("b", "2"), ("c", "3")]),
     );
+    let Value::Map(labels) = top("NEWGTS { 'b' '2' 'a' '1' } RELABEL LABELS") else {
+        panic!("LABELS should return a map");
+    };
+    assert_eq!(
+        labels.borrow().keys().cloned().collect::<Vec<_>>(),
+        vec![Value::from("a"), Value::from("b")],
+    );
+    let Value::Map(labels) = top("NEWGTS { 'h' '1' 'lb' '2' } RELABEL LABELS") else {
+        panic!("LABELS should return a map");
+    };
+    assert_eq!(
+        labels.borrow().keys().cloned().collect::<Vec<_>>(),
+        vec![Value::from("h"), Value::from("lb")],
+    );
     // A `null` key discards the existing labels first.
     assert_top(
         "NEWGTS { 'a' '1' } RELABEL { NULL NULL 'b' '2' } RELABEL LABELS",
@@ -404,6 +418,21 @@ fn setattributes_and_attributes() {
         "NEWGTS { 'a' '1' 'b' '2' } SETATTRIBUTES { 'a' '' 'c' '3' 'b' NULL 'd' '4' } SETATTRIBUTES \
          ATTRIBUTES",
         string_map(&[("c", "3"), ("d", "4")]),
+    );
+    let Value::Map(attributes) = top("NEWGTS { 'b' '2' 'a' '1' } SETATTRIBUTES ATTRIBUTES") else {
+        panic!("ATTRIBUTES should return a map");
+    };
+    assert_eq!(
+        attributes.borrow().keys().cloned().collect::<Vec<_>>(),
+        vec![Value::from("a"), Value::from("b")],
+    );
+    let Value::Map(attributes) = top("NEWGTS { 'zone' 'z' 'unit' 'u' } SETATTRIBUTES ATTRIBUTES")
+    else {
+        panic!("ATTRIBUTES should return a map");
+    };
+    assert_eq!(
+        attributes.borrow().keys().cloned().collect::<Vec<_>>(),
+        vec![Value::from("unit"), Value::from("zone")],
     );
     assert_top(
         "NEWGTS { 'a' '1' } SETATTRIBUTES { NULL 'ignored' 'b' '2' } SETATTRIBUTES ATTRIBUTES",
