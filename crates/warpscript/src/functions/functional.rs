@@ -27,6 +27,8 @@ use super::args::{fail, pop_list, pop_macro};
 use super::math::entropy_error;
 use crate::error::fault::{ArithmeticError, BoundsError};
 use crate::error::{Error, Result};
+use crate::functions::stringformat::{hash_code, java_value_order};
+use crate::hash_order_map::HashOrderMap;
 use crate::lcg48::Lcg48;
 use crate::macros::Macro;
 use crate::stack::Stack;
@@ -642,20 +644,22 @@ fn shuffle(stack: &mut Stack) -> Result<()> {
 }
 
 /// `GROUPBY`: group the elements of a list by the key a macro computes for each of them; a
-/// new list of `[ key [ elements ] ]` pairs in first-seen order.
+/// new list of `[ key [ elements ] ]` pairs in Java `HashMap` iteration order.
 fn groupby(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "GROUPBY";
     let m = pop_macro(stack, NAME, EXPECTS_MACRO)?;
     let list = pop_list(stack, NAME, "operates on a list.")?;
     let items = list.borrow().clone();
-    let mut groups: IndexMap<Value, Vec<Value>> = IndexMap::new();
+    let mut groups = HashOrderMap::new().with_order(java_value_order);
     for element in items {
         let key = apply_macro(stack, &m, std::slice::from_ref(&element))?;
-        groups.entry(key).or_default().push(element);
+        let hash = hash_code(&key);
+        groups.change_or_put(hash, key, Vec::new, |members| members.push(element));
     }
     let result: Vec<Value> = groups
+        .into_entries()
         .into_iter()
-        .map(|(key, members)| Value::list(vec![key, Value::list(members)]))
+        .map(|(_, key, members)| Value::list(vec![key, Value::list(members)]))
         .collect();
     stack.push(Value::list(result));
     Ok(())

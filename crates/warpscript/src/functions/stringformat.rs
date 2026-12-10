@@ -584,7 +584,7 @@ pub(crate) fn java_hashset_items(items: &indexmap::IndexSet<Value>) -> Vec<Value
 }
 
 /// The comparable-class ordering used by Java's `HashMap.TreeNode` when hashes tie.
-fn java_value_order(left: &Value, right: &Value) -> Option<Ordering> {
+pub(crate) fn java_value_order(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Null, Value::Null) => Some(Ordering::Equal),
         (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),

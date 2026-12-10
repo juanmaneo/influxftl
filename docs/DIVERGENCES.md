@@ -319,10 +319,10 @@ The collection functions reproduce the Java implementations, including their edg
 (`SUBLIST` bound arithmetic, `int` truncation of `LONG` indices, Java `int` wrap-around of
 `PACK` field lengths). The differences:
 
-- **`GROUPBY` order.** The groups come out in first-seen order of their keys. Java collects
-  them in a `HashMap`, so the order depends on the hash codes of the keys (and on the
-  table size); scripts that relied on that order were already relying on an unspecified
-  behaviour.
+- **`GROUPBY` order.** Groups follow Java `HashMap` iteration order for keys whose hash codes
+  and comparable-key ordering are modelled. Java identity hash codes, used by some object keys
+  and tree-bin tie breaks, are process-specific and cannot be reproduced exactly; order for
+  those collisions can differ. As in Warp 10, the order is unspecified.
 - **Byte arrays are immutable.** `SET` and `REVERSE` on `BYTES` push a modified copy; Java
   modifies the `byte[]` in place, which is observable when the same array is also referenced
   from a variable or another collection. Lists, maps and sets are shared handles exactly like

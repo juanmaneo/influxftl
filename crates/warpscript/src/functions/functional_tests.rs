@@ -626,7 +626,7 @@ fn shuffle_function() {
 fn groupby() {
     assert_eq!(
         show("[ 1 2 3 4 5 ] <% 2 % %> GROUPBY"),
-        "[[1, [1, 3, 5]], [0, [2, 4]]]"
+        "[[0, [2, 4]], [1, [1, 3, 5]]]"
     );
     assert_eq!(
         show("[ 'a' 'bb' 'c' ] <% SIZE %> GROUPBY"),
