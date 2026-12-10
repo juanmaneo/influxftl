@@ -8,7 +8,7 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 
 - All 2193 Warp 10 function names are registered. Per-function status: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 - Registered does not mean identical. Known differences: [docs/DIVERGENCES.md](docs/DIVERGENCES.md).
-- Not a full network replacement. The only HTTP endpoints are `POST /api/v0/exec` and `GET /health`. There is no `/api/v0/update` or `/api/v0/find`: scripts write with `UPDATE` and read with `FETCH` and `FIND`.
+- Not a full network replacement. The HTTP endpoints are `POST /api/v0/exec`, `/api/v0/check` and `GET /health`. There is no `/api/v0/update` or `/api/v0/find`: scripts write with `UPDATE` and read with `FETCH` and `FIND`.
 - Not ported: the Warp 10 storage engine, Datalog, Plasma, the runner service, HFiles, token cryptography, on-disk macro repositories, remote WarpFleet, and Java-only features (`JAVA`, Py4J, class-loader `EXT`), which are absent or refused.
 
 ## 2. Architecture
@@ -120,7 +120,7 @@ INFLUXFTL_CONFIG='{"warp.aes.securescripts":"hex:<32, 48 or 64 hex digits>"}'
 ### Security
 
 - **No TLS.** The built-in server speaks plain HTTP. Listen on loopback, or put a TLS-terminating proxy in front. A non-loopback listener refuses to start without `INFLUXFTL_HTTP_BEARER_TOKEN`.
-- **The bearer token protects only `/api/v0/exec`.** `/health` stays public. The token is not a Warp 10 token and grants no capabilities.
+- **The bearer token protects only `/api/v0/exec`.** `/api/v0/check` and `/health` stay public. The token is not a Warp 10 token and grants no capabilities.
 - **Tokens are not checked.** Datastore functions accept any string as a token and ignore it, so there is no per-token access control. Only `CAPADD` and the `X-Warp10-Capabilities` header look tokens up, in `INFLUXFTL_CAPADD_TOKENS`.
 - **Capabilities are grants, not authentication.** `INFLUXFTL_CAPABILITIES` applies to every script that the process runs.
 - **InfluxDB 3 over plain HTTP.** The client refuses `https://` rather than downgrading it. Use a trusted network or a TLS-terminating proxy, because `INFLUXDB3_AUTH_TOKEN` travels on that connection.

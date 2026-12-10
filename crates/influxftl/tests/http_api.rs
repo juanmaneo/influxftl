@@ -49,6 +49,33 @@ fn response_parts(response: &str) -> Result<(&str, &str), Box<dyn Error>> {
 }
 
 #[test]
+fn check_matches_warp10_for_methods_queries_and_preflight() -> Result<(), Box<dyn Error>> {
+    for method in ["GET", "POST", "HEAD", "DELETE"] {
+        let request = format!(
+            "{method} /api/v0/check?probe=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        );
+        let response = exchange(request.as_bytes())?;
+        assert_eq!(response_parts(&response)?, ("HTTP/1.1 200 OK", ""));
+        assert!(!response.contains("Access-Control-Allow-Origin:"));
+    }
+
+    let response = exchange(b"OPTIONS /api/v0/check HTTP/1.1\r\nHost: x\r\n\r\n")?;
+    assert_eq!(response_parts(&response)?, ("HTTP/1.1 200 OK", ""));
+    for header in [
+        "Access-Control-Allow-Origin: *\r\n",
+        "Access-Control-Allow-Private-Network: true\r\n",
+        "Access-Control-Allow-Methods: OPTIONS,POST,GET\r\n",
+        "Access-Control-Allow-Headers: X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network\r\n",
+        "Access-Control-Max-Age: 2592000\r\n",
+    ] {
+        assert!(response.contains(header), "missing {header:?}: {response}");
+    }
+    let response = exchange(b"GET /api/v0/check/ HTTP/1.1\r\nHost: x\r\n\r\n")?;
+    assert_eq!(response_parts(&response)?.0, "HTTP/1.1 404 Not Found");
+    Ok(())
+}
+
+#[test]
 fn exec_path_parameters_decode_before_the_script_and_ignore_the_query() -> Result<(), Box<dyn Error>>
 {
     let request = post(

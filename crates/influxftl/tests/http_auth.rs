@@ -166,6 +166,21 @@ fn health_remains_public_when_execution_authentication_is_configured() -> Result
 }
 
 #[test]
+fn warp10_check_remains_public_when_execution_authentication_is_configured()
+-> Result<(), Box<dyn Error>> {
+    let response = exchange(
+        config_with_token(ENDPOINT_TOKEN)?,
+        b"GET /api/v0/check HTTP/1.1\r\nHost: x\r\n\r\n",
+    )?;
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "the Warp 10 check endpoint should remain public: {response}"
+    );
+    assert!(response.ends_with("\r\n\r\n"), "{response}");
+    Ok(())
+}
+
+#[test]
 fn sensitive_request_headers_are_never_exposed_to_scripts() -> Result<(), Box<dyn Error>> {
     let headers = format!(
         "Authorization: Bearer {ENDPOINT_TOKEN}\r\nCookie: session=cookie-secret\r\nProxy-Authorization: Basic proxy-secret\r\nX-Warp10-Capabilities: capability-secret\r\nX-Warp10-Expose-Headers: requestHeaders\r\nX-Visible: visible-value\r\n"

@@ -608,6 +608,34 @@ fn route(
         );
     }
     match (request.method.as_str(), target_path) {
+        ("OPTIONS", "/api/v0/check") => Ok(Response {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
+                (
+                    "Access-Control-Allow-Private-Network".to_owned(),
+                    "true".to_owned(),
+                ),
+                (
+                    "Access-Control-Allow-Methods".to_owned(),
+                    "OPTIONS,POST,GET".to_owned(),
+                ),
+                (
+                    "Access-Control-Allow-Headers".to_owned(),
+                    "X-Warp10-Token,X-Warp10-WarpScriptSession,Access-Control-Request-Private-Network"
+                        .to_owned(),
+                ),
+                ("Access-Control-Max-Age".to_owned(), "2592000".to_owned()),
+            ],
+            body: Vec::new(),
+        }),
+        (_, "/api/v0/check") => Ok(Response {
+            status: 200,
+            reason: "OK",
+            headers: Vec::new(),
+            body: Vec::new(),
+        }),
         ("GET", "/health") => Ok(Response::text(200, "OK", "ok")),
         (_, "/health") => Err(Rejection::MethodNotAllowed),
         _ => Err(Rejection::NotFound),
