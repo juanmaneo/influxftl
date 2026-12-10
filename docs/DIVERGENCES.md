@@ -336,8 +336,6 @@ The collection functions reproduce the Java implementations, including their edg
   merge sort is used, so a comparator macro with side effects is called in a different order.
   Inconsistent comparators never raise Java's `Comparison method violates its general
   contract!`.
-- **`SET` with a path on `BYTES`** raises `SET expects a LONG key when operating on a byte
-  array.` (Java: a `ClassCastException` text).
 - **`->V` builds a `LIST`.** Warp 10 pushes a `VLIST` (`[ 1 2 ] ->V TYPEOF` gives `VLIST` on
   the oracle, `LIST` here); `V->` copies it. `->VEC` builds a `VECTOR` (§23).
 - **Geo Time Series operands.** `SIZE`, `REMOVE`, `INDEXOF`, `CLONE`, `APPEND`, `SHRINK`,

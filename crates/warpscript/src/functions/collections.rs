@@ -38,7 +38,7 @@ use super::gts::tuple_at_index;
 use super::gts_reduce::{hash_order, table_size_for, utf16_hash};
 use crate::error::collections::CollectionError;
 use crate::error::fault::BoundsError;
-use crate::error::{Error, Result};
+use crate::error::{Class, Error, Result};
 use crate::gts::{GeoTimeSerie, Gts, Type};
 use crate::stack::Stack;
 use crate::value::{List, Value, ensure_mutable, freeze, is_frozen};
@@ -475,10 +475,7 @@ fn set_nested(container: &Value, path: &List, value: Value) -> Result<()> {
         return Err(index_out_of_bounds(-1, 0));
     };
     let Value::List(root) = container else {
-        return Err(fail(
-            NAME,
-            "expects a LONG key when operating on a byte array.",
-        ));
+        return Err(Error::class_cast(container.kind(), Class::List));
     };
     let target = nested_get(root, &indices).map_err(|_| fail(NAME, NESTED_PATH))?;
     let Value::List(target) = target else {

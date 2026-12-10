@@ -358,7 +358,7 @@ fn set_at_nested_path() {
     );
     assert_fails(
         "'00' HEX-> 1 [ 0 ] SET",
-        "SET expects a LONG key when operating on a byte array.",
+        "class [B cannot be cast to class java.util.List",
     );
 }
 
