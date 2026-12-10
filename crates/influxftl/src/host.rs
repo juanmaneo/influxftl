@@ -9,6 +9,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use warpscript::encoding::hex_decode;
+use warpscript::processing::codec::base64_payload;
+use warpscript::quasar::{QuasarCodec, QuasarError, TokenRevocationList, TrlError};
 use warpscript::secure_script::{
     AES_SCRIPTS_PROPERTY, AES_SECURE_SCRIPTS_PROPERTY, SecureScriptKeyError, WarpSecureCodec,
 };
@@ -24,6 +27,14 @@ pub const CAPADD_TOKENS_VARIABLE: &str = "INFLUXFTL_CAPADD_TOKENS";
 pub const HTTP_BEARER_TOKEN_VARIABLE: &str = "INFLUXFTL_HTTP_BEARER_TOKEN";
 /// `warp.aes.metasets` value, in Warp 10's `hex:` or `base64:` key format.
 pub const METASETS_KEY_VARIABLE: &str = "INFLUXFTL_METASETS_KEY";
+
+// Warp 10 3.5.0 Configuration, WarpDist.extractKeys and QuasarConfiguration.
+const HASH_TOKEN_PROPERTY: &str = "warp.hash.token";
+const AES_TOKEN_PROPERTY: &str = "warp.aes.token";
+const HASH_APP_PROPERTY: &str = "warp.hash.app";
+const TRL_DIRECTORY_PROPERTY: &str = "warp.trl.dir";
+const TRL_SCAN_PERIOD_PROPERTY: &str = "warp.trl.scan.period";
+const TRL_STARTUP_DELAY_PROPERTY: &str = "warp.trl.startup.delay";
 
 /// A host stack configuration setting could not be read or validated.
 #[derive(Debug, thiserror::Error)]
@@ -68,20 +79,66 @@ pub enum HostConfigError {
     /// The secure-script AES key is malformed or has an unsupported length.
     #[error("warp.aes.scripts or legacy warp.aes.securescripts is invalid: {0}")]
     InvalidSecureScriptKey(#[source] SecureScriptKeyError),
+    /// Selecting Quasar requires all three keys; mandatory TRL loading also needs a directory.
+    #[error("Quasar configuration requires {property}")]
+    MissingQuasarProperty {
+        /// The required property that was not supplied.
+        property: &'static str,
+    },
+    /// A selected Quasar key did not use a supported encoding.
+    #[error("{property} must use hex: or base64: key data, not a data URI")]
+    UnsupportedQuasarKeyEncoding {
+        /// The property containing the invalid key.
+        property: &'static str,
+    },
+    /// A selected Quasar key could not be decoded.
+    #[error("{property} is not a valid hex: or base64: key")]
+    InvalidQuasarKeyEncoding {
+        /// The property containing the invalid key.
+        property: &'static str,
+        /// The underlying encoding error, without key material.
+        #[source]
+        source: warpscript::Error,
+    },
+    /// A selected SipHash key was not exactly 16 bytes.
+    #[error("{property} must contain exactly 16 bytes")]
+    InvalidQuasarHashKeyLength {
+        /// The property containing the invalid key.
+        property: &'static str,
+        /// The failed conversion to a fixed-size SipHash key.
+        #[source]
+        source: std::array::TryFromSliceError,
+    },
+    /// The token AES key was not 16, 24 or 32 bytes.
+    #[error("warp.aes.token is invalid")]
+    InvalidQuasarAesKey(#[source] QuasarError),
+    /// A requested TRL scheduling mode is not implemented by this snapshot-only host.
+    #[error(
+        "{property} is unsupported: TRLs load once at startup; only startup delay 0 is supported"
+    )]
+    UnsupportedTrlSetting {
+        /// The unsupported scheduling property.
+        property: &'static str,
+    },
+    /// A configured TRL directory did not yield a complete, valid snapshot.
+    #[error("cannot load warp.trl.dir snapshot")]
+    InvalidQuasarTrl(#[source] TrlError),
 }
 
 /// Stack settings supplied by the process host.
 ///
-/// Capabilities and configuration values are copied to every new script stack. The token map is
-/// an exact-match allowlist used by `CAPADD`; it does not validate or decode tokens. The
-/// optional HTTP bearer credential is for endpoint authentication only and is never installed
-/// as a script capability. When `warp.aes.scripts` or its legacy alias is configured, its
-/// validated codec is shared by the stacks.
+/// Capabilities and configuration values are copied to every new script stack. `CAPADD` and
+/// request capability tokens first consult the explicit legacy map, then validate Quasar read
+/// or write tokens when configured. An explicit map entry bypasses Quasar validation, including
+/// expiry and revocation. Datastore tokens are not checked. The optional HTTP bearer credential
+/// authenticates the endpoint only. Configured codecs and the startup TRL snapshot are shared
+/// by stacks; constructing a new configuration is required to reload keys or revocations.
 #[derive(Clone, Default)]
 pub struct HostConfig {
     capabilities: IndexMap<String, String>,
     properties: IndexMap<String, String>,
     secure_codec: Option<Arc<WarpSecureCodec>>,
+    quasar: Option<Arc<QuasarTokenValidator>>,
     token_attributes: Arc<BTreeMap<String, IndexMap<String, String>>>,
     http_bearer_token: Option<String>,
 }
@@ -96,6 +153,7 @@ impl fmt::Debug for HostConfig {
                 "secure_script_codec_configured",
                 &self.secure_codec.is_some(),
             )
+            .field("quasar_configured", &self.quasar.is_some())
             .field("configured_tokens_count", &self.token_attributes.len())
             .field(
                 "http_bearer_auth_configured",
@@ -115,11 +173,18 @@ impl HostConfig {
     /// `warp.aes.securescripts` alias is used only when `warp.aes.scripts` is absent; an invalid
     /// canonical value is rejected rather than falling back to the alias.
     ///
+    /// Any Quasar key or TRL property selects Quasar validation and requires `warp.hash.token`,
+    /// `warp.aes.token` and `warp.hash.app`. Keys accept `hex:` or `base64:` encoding. A configured
+    /// `warp.trl.dir` is loaded synchronously once, without a fail-open grace period. Explicit
+    /// `warp.trl.scan.period` is unsupported; `warp.trl.startup.delay` accepts only `0`, which
+    /// requires a TRL directory. No TRL properties means integrity and expiry checks only.
+    ///
     /// # Errors
     ///
     /// A non-UTF-8 variable, malformed JSON, malformed secure-script AES key, invalid HTTP bearer
     /// credential, or a token entry with an empty token or an attribute that is not a `.cap:` name
-    /// with a non-empty capability name.
+    /// with a non-empty capability name. Also rejects missing or invalid selected Quasar keys,
+    /// unsupported TRL settings and any failure to load a configured TRL snapshot.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, HostConfigError> {
         let capabilities = string_map(lookup, CAPABILITIES_VARIABLE)?;
         let mut properties = string_map(lookup, CONFIG_VARIABLE)?;
@@ -138,6 +203,7 @@ impl HostConfig {
             }
             None => None,
         };
+        let quasar = QuasarTokenValidator::from_properties(&properties)?.map(Arc::new);
         let token_attributes = token_map(lookup)?;
         let http_bearer_token = text_setting(lookup, HTTP_BEARER_TOKEN_VARIABLE)?;
         if http_bearer_token
@@ -150,6 +216,7 @@ impl HostConfig {
             capabilities,
             properties,
             secure_codec,
+            quasar,
             token_attributes: Arc::new(token_attributes),
             http_bearer_token,
         })
@@ -171,12 +238,99 @@ impl HostConfig {
         );
         stack.set_token_resolver(Some(Rc::new(ConfiguredTokenResolver {
             token_attributes: Arc::clone(&self.token_attributes),
+            quasar: self.quasar.as_ref().map(Arc::clone),
         })));
     }
 }
 
 struct ConfiguredTokenResolver {
     token_attributes: Arc<BTreeMap<String, IndexMap<String, String>>>,
+    quasar: Option<Arc<QuasarTokenValidator>>,
+}
+
+struct QuasarTokenValidator {
+    codec: QuasarCodec,
+    revocations: TokenRevocationList,
+}
+
+impl QuasarTokenValidator {
+    fn from_properties(
+        properties: &IndexMap<String, String>,
+    ) -> Result<Option<Self>, HostConfigError> {
+        let selected = [
+            HASH_TOKEN_PROPERTY,
+            AES_TOKEN_PROPERTY,
+            HASH_APP_PROPERTY,
+            TRL_DIRECTORY_PROPERTY,
+            TRL_SCAN_PERIOD_PROPERTY,
+            TRL_STARTUP_DELAY_PROPERTY,
+        ]
+        .iter()
+        .any(|property| properties.contains_key(*property));
+        if !selected {
+            return Ok(None);
+        }
+        let token_key = quasar_hash_key(properties, HASH_TOKEN_PROPERTY)?;
+        let aes_key = quasar_key(properties, AES_TOKEN_PROPERTY)?;
+        let codec =
+            QuasarCodec::new(&aes_key, &token_key).map_err(HostConfigError::InvalidQuasarAesKey)?;
+        let app_key = quasar_hash_key(properties, HASH_APP_PROPERTY)?;
+        if properties.contains_key(TRL_SCAN_PERIOD_PROPERTY) {
+            return Err(HostConfigError::UnsupportedTrlSetting {
+                property: TRL_SCAN_PERIOD_PROPERTY,
+            });
+        }
+        if let Some(delay) = properties.get(TRL_STARTUP_DELAY_PROPERTY) {
+            if delay != "0" {
+                return Err(HostConfigError::UnsupportedTrlSetting {
+                    property: TRL_STARTUP_DELAY_PROPERTY,
+                });
+            }
+            if !properties.contains_key(TRL_DIRECTORY_PROPERTY) {
+                return Err(HostConfigError::MissingQuasarProperty {
+                    property: TRL_DIRECTORY_PROPERTY,
+                });
+            }
+        }
+        let revocations = match properties.get(TRL_DIRECTORY_PROPERTY) {
+            Some(directory) => TokenRevocationList::load_directory(directory, &app_key)
+                .map_err(HostConfigError::InvalidQuasarTrl)?,
+            None => TokenRevocationList::new(&app_key),
+        };
+        Ok(Some(Self { codec, revocations }))
+    }
+}
+
+fn quasar_key(
+    properties: &IndexMap<String, String>,
+    property: &'static str,
+) -> Result<Vec<u8>, HostConfigError> {
+    let value = properties
+        .get(property)
+        .ok_or(HostConfigError::MissingQuasarProperty { property })?;
+    let decoded = if let Some(hex) = value.strip_prefix("hex:") {
+        hex_decode(hex)
+    } else if let Some(base64) = value
+        .strip_prefix("base64:")
+        .filter(|text| !text.contains(','))
+    {
+        // This public decoder also supports data URIs; configuration keys accept raw data only.
+        base64_payload(base64)
+    } else {
+        return Err(HostConfigError::UnsupportedQuasarKeyEncoding { property });
+    };
+    decoded.map_err(|source| HostConfigError::InvalidQuasarKeyEncoding { property, source })
+}
+
+fn quasar_hash_key(
+    properties: &IndexMap<String, String>,
+    property: &'static str,
+) -> Result<[u8; 16], HostConfigError> {
+    let bytes = quasar_key(properties, property)?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|source| HostConfigError::InvalidQuasarHashKeyLength { property, source })
 }
 
 struct SharedSecureCodec(Arc<WarpSecureCodec>);
@@ -193,7 +347,26 @@ impl SecureCodec for SharedSecureCodec {
 
 impl TokenResolver for ConfiguredTokenResolver {
     fn token_attributes(&self, token: &str) -> Option<IndexMap<String, String>> {
-        self.token_attributes.get(token).cloned()
+        if let Some(attributes) = self.token_attributes.get(token) {
+            return Some(attributes.clone());
+        }
+        let validator = self.quasar.as_ref()?;
+        let attributes = match validator
+            .codec
+            .decode_read_with_trl(token, &validator.revocations)
+        {
+            Ok(read) => read.attributes,
+            Err(_read_rejection) => match validator
+                .codec
+                .decode_write_with_trl(token, &validator.revocations)
+            {
+                Ok(write) => write.attributes,
+                // TokenResolver is the denial boundary: both typed failures deliberately become
+                // one generic invalid-token response, as in Warp 10 Capabilities.add.
+                Err(_write_rejection) => return None,
+            },
+        };
+        Some(attributes.unwrap_or_else(IndexMap::new))
     }
 }
 
