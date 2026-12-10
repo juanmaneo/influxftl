@@ -170,6 +170,11 @@ fn read_record_matches_reference_both_ways() -> TestResult {
         READ,
         "read bytes should match reference"
     );
+    assert_eq!(
+        codec.decode_read_unvalidated(READ)?,
+        record,
+        "reference read token should decode"
+    );
     assert!(
         matches!(codec.decode_read(READ), Err(QuasarError::Expired)),
         "expired reference read token should be rejected"
@@ -185,6 +190,11 @@ fn write_record_matches_reference_both_ways() -> TestResult {
         codec.encode_write(&record)?,
         WRITE,
         "write bytes should match reference"
+    );
+    assert_eq!(
+        codec.decode_write_unvalidated(WRITE)?,
+        record,
+        "reference write token should decode"
     );
     assert!(
         matches!(codec.decode_write(WRITE), Err(QuasarError::Expired)),
@@ -233,12 +243,24 @@ fn long_lists_optional_fields_and_aes_key_sizes_round_trip() -> TestResult {
 #[test]
 fn unknown_compact_types_are_skipped_with_nested_field_state() -> TestResult {
     let codec = QuasarCodec::new(&AES, &SIP)?;
+    assert_eq!(
+        codec.decode_write_unvalidated(UNKNOWN_FIELDS)?,
+        write_record(),
+        "unknown nested fields should be skipped"
+    );
     assert!(
         matches!(
             codec.decode_write(UNKNOWN_FIELDS),
             Err(QuasarError::Expired)
         ),
         "unknown nested fields should be skipped before expiry validation"
+    );
+    assert!(
+        matches!(
+            codec.decode_write_unvalidated(DEEP_FIELDS),
+            Err(QuasarError::NestingLimit)
+        ),
+        "excessive nesting should fail without expiry validation"
     );
     assert!(
         matches!(
@@ -250,9 +272,19 @@ fn unknown_compact_types_are_skipped_with_nested_field_state() -> TestResult {
     Ok(())
 }
 
-fn millis_now() -> Result<i64, Box<dyn std::error::Error>> {
-    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    Ok(i64::try_from(elapsed.as_millis())?)
+#[test]
+fn unvalidated_decoding_still_checks_text_wrap_and_checksum() -> TestResult {
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    assert!(matches!(
+        codec.decode_read_unvalidated("!"),
+        Err(QuasarError::Text(_))
+    ));
+    let other = QuasarCodec::new(&AES, &[0; 16])?;
+    assert!(matches!(
+        other.decode_write_unvalidated(WRITE),
+        Err(QuasarError::InvalidChecksum)
+    ));
+    Ok(())
 }
 
 #[test]
@@ -280,44 +312,32 @@ fn expired_read_and_write_tokens_are_rejected() -> TestResult {
 }
 
 #[test]
-fn expiry_equal_to_current_millisecond_is_valid() -> TestResult {
-    use std::time::{Duration, Instant};
-
-    // The clock cannot be injected, so the test waits for a decode that runs entirely within
-    // the millisecond it encoded as its expiry. Such a decode must succeed: expiry is expired
-    // only when strictly before the current time.
-    let codec = QuasarCodec::new(&AES, &SIP)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut read_checked = false;
-    let mut write_checked = false;
-    while Instant::now() < deadline && !(read_checked && write_checked) {
-        let now = millis_now()?;
-        if !read_checked {
-            let mut record = read_record();
-            record.expiry_timestamp = now;
-            let text = codec.encode_read(&record)?;
-            let result = codec.decode_read(&text);
-            if millis_now()? == now {
-                assert_eq!(result?, record, "read token expiring now should be valid");
-                read_checked = true;
-            }
-        }
-        if !write_checked {
-            let mut record = write_record();
-            record.expiry_timestamp = now;
-            let text = codec.encode_write(&record)?;
-            let result = codec.decode_write(&text);
-            if millis_now()? == now {
-                assert_eq!(result?, record, "write token expiring now should be valid");
-                write_checked = true;
-            }
-        }
+fn expiry_is_expired_only_when_strictly_before_the_supplied_time() {
+    let read = read_record();
+    let write = write_record();
+    let expiry = read.expiry_timestamp;
+    assert_eq!(expiry, write.expiry_timestamp);
+    for (now, expired) in [(expiry - 1, false), (expiry, false), (expiry + 1, true)] {
+        assert_eq!(
+            matches!(read.ensure_unexpired_at(now), Err(QuasarError::Expired)),
+            expired,
+            "read token at {now}"
+        );
+        assert_eq!(
+            matches!(write.ensure_unexpired_at(now), Err(QuasarError::Expired)),
+            expired,
+            "write token at {now}"
+        );
     }
-    assert!(
-        read_checked && write_checked,
-        "both equality boundaries should be observed within two seconds"
-    );
-    Ok(())
+    let mut forever = read;
+    forever.expiry_timestamp = i64::MAX;
+    assert!(forever.ensure_unexpired_at(i64::MAX).is_ok());
+    forever.expiry_timestamp = i64::MIN;
+    assert!(forever.ensure_unexpired_at(i64::MIN).is_ok());
+    assert!(matches!(
+        forever.ensure_unexpired_at(i64::MIN + 1),
+        Err(QuasarError::Expired)
+    ));
 }
 
 #[test]

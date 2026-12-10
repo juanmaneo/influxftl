@@ -4,7 +4,9 @@
 //! Warp 10 3.5.0 Quasar read and write token record codec.
 //!
 //! Decoding verifies the wrapping and keyed checksum, and rejects a token whose expiry is
-//! strictly before the current time. It is **not** token authorization: it does not check
+//! strictly before the current time. `decode_*_unvalidated` performs the same integrity checks
+//! without the expiry check, for callers that must inspect expired tokens and then apply
+//! `ensure_unexpired_at` themselves. It is **not** token authorization: it does not check
 //! issuance time, application revocation, policies, or access rights. The optional
 //! `*_with_trl` methods check a caller-managed token revocation snapshot, not application
 //! revocation or automatic TRL loading. Callers must apply remaining checks separately.
@@ -67,6 +69,16 @@ pub struct ReadToken {
     pub dataviz: Option<bool>,
 }
 
+impl ReadToken {
+    /// Reject this token if its expiry is strictly before `now`, in Unix milliseconds.
+    ///
+    /// # Errors
+    /// Returns [`QuasarError::Expired`] when `expiry_timestamp` is before `now`.
+    pub fn ensure_unexpired_at(&self, now: i64) -> Result<()> {
+        ensure_unexpired(self.expiry_timestamp, now)
+    }
+}
+
 /// The contents of a write token. Timestamps are milliseconds since the Unix epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteToken {
@@ -88,6 +100,16 @@ pub struct WriteToken {
     pub labels: Option<StringMap>,
     /// Optional attributes.
     pub attributes: Option<StringMap>,
+}
+
+impl WriteToken {
+    /// Reject this token if its expiry is strictly before `now`, in Unix milliseconds.
+    ///
+    /// # Errors
+    /// Returns [`QuasarError::Expired`] when `expiry_timestamp` is before `now`.
+    pub fn ensure_unexpired_at(&self, now: i64) -> Result<()> {
+        ensure_unexpired(self.expiry_timestamp, now)
+    }
 }
 
 /// Failures to construct or use the Quasar record codec.
@@ -317,6 +339,30 @@ impl QuasarCodec {
         Ok(self.wrap(&writer.out))
     }
 
+    /// Decode and integrity-check a read token without checking its expiry.
+    ///
+    /// The fields are authenticated, but the token may be expired. Callers must apply
+    /// [`ReadToken::ensure_unexpired_at`] before trusting it. This is not authorization.
+    ///
+    /// # Errors
+    /// Returns an error for invalid text, wrapping, checksum, or read-token record.
+    pub fn decode_read_unvalidated(&self, text: &str) -> Result<ReadToken> {
+        let data = self.unwrap_payload(text)?;
+        read_token(&data)
+    }
+
+    /// Decode and integrity-check a write token without checking its expiry.
+    ///
+    /// The fields are authenticated, but the token may be expired. Callers must apply
+    /// [`WriteToken::ensure_unexpired_at`] before trusting it. This is not authorization.
+    ///
+    /// # Errors
+    /// Returns an error for invalid text, wrapping, checksum, or write-token record.
+    pub fn decode_write_unvalidated(&self, text: &str) -> Result<WriteToken> {
+        let data = self.unwrap_payload(text)?;
+        write_token(&data)
+    }
+
     /// Decode and integrity-check a read token, then reject it if expired.
     ///
     /// This is not authorization: it does not check issuance, revocation, policies, or rights.
@@ -326,9 +372,8 @@ impl QuasarCodec {
     /// unavailable or out-of-range system time, or [`QuasarError::Expired`] when expiry
     /// is strictly before the current time.
     pub fn decode_read(&self, text: &str) -> Result<ReadToken> {
-        let data = self.unwrap_payload(text)?;
-        let token = read_token(&data)?;
-        ensure_unexpired(token.expiry_timestamp, now_millis()?)?;
+        let token = self.decode_read_unvalidated(text)?;
+        token.ensure_unexpired_at(now_millis()?)?;
         Ok(token)
     }
 
@@ -341,9 +386,8 @@ impl QuasarCodec {
     /// unavailable or out-of-range system time, or [`QuasarError::Expired`] when expiry
     /// is strictly before the current time.
     pub fn decode_write(&self, text: &str) -> Result<WriteToken> {
-        let data = self.unwrap_payload(text)?;
-        let token = write_token(&data)?;
-        ensure_unexpired(token.expiry_timestamp, now_millis()?)?;
+        let token = self.decode_write_unvalidated(text)?;
+        token.ensure_unexpired_at(now_millis()?)?;
         Ok(token)
     }
 
