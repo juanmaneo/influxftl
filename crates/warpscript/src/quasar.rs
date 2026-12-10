@@ -30,7 +30,7 @@ use indexmap::IndexMap;
 use thiserror::Error;
 
 use crate::encoding::{opb64_decode, opb64_encode};
-use crate::functions::collections::siphash24_palindromic;
+use crate::functions::collections::{siphash24, siphash24_palindromic};
 use crate::functions::crypto::{Kek, aes_unwrap, aes_wrap};
 
 /// An insertion-ordered Thrift string map. Its order determines the encoded bytes.
@@ -200,24 +200,69 @@ pub enum TrlError {
     },
 }
 
+/// Split a raw 16-byte SipHash key into its big-endian words.
+fn key_words(key: &[u8; 16]) -> (u64, u64) {
+    let (first, second) = key.split_at(8);
+    let mut k0 = [0; 8];
+    let mut k1 = [0; 8];
+    k0.copy_from_slice(first);
+    k1.copy_from_slice(second);
+    (u64::from_be_bytes(k0), u64::from_be_bytes(k1))
+}
+
 /// A caller-managed snapshot of revoked tokens, applications and refresh cutoffs.
 ///
+/// Applications are identified, as in Warp 10, by the keyed SipHash-2-4 of their UTF-8 name
+/// under the `SIPHASH_APPID` key, with the empty name mapping to zero.
 /// This does not load, select, or refresh files.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct TokenRevocationList {
+    app_key: (u64, u64),
     hashes: HashSet<u64>,
-    applications: HashSet<String>,
-    refresh_after: HashMap<String, i64>,
+    applications: HashSet<u64>,
+    refresh_after: HashMap<u64, i64>,
+}
+
+// The application key is secret material, so it is kept out of `Debug` output.
+impl std::fmt::Debug for TokenRevocationList {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenRevocationList")
+            .field("hashes", &self.hashes.len())
+            .field("applications", &self.applications.len())
+            .field("refresh_after", &self.refresh_after.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TokenRevocationList {
+    /// Create an empty list using the raw, big-endian application SipHash key.
+    #[must_use]
+    pub fn new(app_key: &[u8; 16]) -> Self {
+        Self {
+            app_key: key_words(app_key),
+            hashes: HashSet::new(),
+            applications: HashSet::new(),
+            refresh_after: HashMap::new(),
+        }
+    }
+
+    /// Compute the Warp 10 application id: SipHash-2-4 of the UTF-8 name, or zero if empty.
+    #[must_use]
+    pub fn application_hash(&self, application: &str) -> u64 {
+        if application.is_empty() {
+            return 0;
+        }
+        siphash24(self.app_key.0, self.app_key.1, application.as_bytes())
+    }
+
     /// Parse token hashes and `+application` entries, skipping blank lines and comments.
-    /// Application names are matched exactly, unlike the reference's keyed hash comparison.
+    /// Application entries are hashed with `app_key`, as the reference loader does.
     ///
     /// # Errors
     /// Rejects malformed hashes; unlike the reference, hashes must be exactly 16 hex digits.
-    pub fn parse(text: &str) -> std::result::Result<Self, TrlError> {
-        let mut list = Self::default();
+    pub fn parse(text: &str, app_key: &[u8; 16]) -> std::result::Result<Self, TrlError> {
+        let mut list = Self::new(app_key);
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
             let entry = raw.trim_matches(|character: char| character <= ' ');
@@ -225,7 +270,7 @@ impl TokenRevocationList {
                 continue;
             }
             if let Some(application) = entry.strip_prefix('+') {
-                list.applications.insert(application.to_owned());
+                list.applications.insert(list.application_hash(application));
                 continue;
             }
             if entry.len() != 16 {
@@ -244,18 +289,20 @@ impl TokenRevocationList {
     /// Set the issuance cutoff in Unix milliseconds for an application, replacing any prior cutoff.
     /// The reference checks cutoffs but does not populate them from TRL files.
     pub fn set_application_refresh(&mut self, application: &str, cutoff: i64) {
-        self.refresh_after.insert(application.to_owned(), cutoff);
+        self.refresh_after
+            .insert(self.application_hash(application), cutoff);
     }
 
     fn ensure_issuer_accepted(&self, application: &str, issuance: i64) -> Result<()> {
+        let id = self.application_hash(application);
         if self
             .refresh_after
-            .get(application)
+            .get(&id)
             .is_some_and(|&cutoff| issuance < cutoff)
         {
             return Err(QuasarError::Expired);
         }
-        if self.applications.contains(application) {
+        if self.applications.contains(&id) {
             return Err(QuasarError::ApplicationRevoked);
         }
         Ok(())
@@ -285,14 +332,9 @@ impl QuasarCodec {
     /// Returns [`QuasarError::InvalidAesKeyLength`] unless the AES key is 16, 24, or 32 bytes.
     pub fn new(aes_key: &[u8], sip_key: &[u8; 16]) -> Result<Self> {
         let kek = Kek::new(aes_key).ok_or(QuasarError::InvalidAesKeyLength(aes_key.len()))?;
-        let (first, second) = sip_key.split_at(8);
-        let mut k0 = [0; 8];
-        let mut k1 = [0; 8];
-        k0.copy_from_slice(first);
-        k1.copy_from_slice(second);
         Ok(Self {
             kek,
-            sip_key: (u64::from_be_bytes(k0), u64::from_be_bytes(k1)),
+            sip_key: key_words(sip_key),
         })
     }
 

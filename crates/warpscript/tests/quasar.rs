@@ -66,19 +66,22 @@ fn token_trl_checked_decoding() -> TestResult {
     write.expiry_timestamp = i64::MAX;
     let read_text = codec.encode_read(&read)?;
     let write_text = codec.encode_write(&write)?;
-    let list = TokenRevocationList::parse(&format!(
-        " # comment\n\n{:016x}\n",
-        codec.token_revocation_hash(&read_text)
-    ))?;
+    let list = TokenRevocationList::parse(
+        &format!(
+            " # comment\n\n{:016x}\n",
+            codec.token_revocation_hash(&read_text)
+        ),
+        &SIP,
+    )?;
     assert!(matches!(
         codec.decode_read_with_trl(&read_text, &list),
         Err(QuasarError::Revoked)
     ));
     assert_eq!(codec.decode_write_with_trl(&write_text, &list)?, write);
-    let list = TokenRevocationList::parse(&format!(
-        "{:016X}\n",
-        codec.token_revocation_hash(&write_text)
-    ))?;
+    let list = TokenRevocationList::parse(
+        &format!("{:016X}\n", codec.token_revocation_hash(&write_text)),
+        &SIP,
+    )?;
     assert!(matches!(
         codec.decode_write_with_trl(&write_text, &list),
         Err(QuasarError::Revoked)
@@ -94,10 +97,10 @@ fn token_trl_checked_decoding() -> TestResult {
 #[test]
 fn token_trl_revocation_precedes_decoding_and_expiry() -> TestResult {
     let codec = QuasarCodec::new(&AES, &SIP)?;
-    let list = TokenRevocationList::parse(&format!(
-        "{:016x}\r\n",
-        codec.token_revocation_hash("not a token")
-    ))?;
+    let list = TokenRevocationList::parse(
+        &format!("{:016x}\r\n", codec.token_revocation_hash("not a token")),
+        &SIP,
+    )?;
     assert!(
         matches!(
             codec.decode_read_with_trl("not a token", &list),
@@ -105,7 +108,8 @@ fn token_trl_revocation_precedes_decoding_and_expiry() -> TestResult {
         ),
         "a listed token should be reported revoked before it is decoded"
     );
-    let list = TokenRevocationList::parse(&format!("{:016x}", codec.token_revocation_hash(READ)))?;
+    let list =
+        TokenRevocationList::parse(&format!("{:016x}", codec.token_revocation_hash(READ)), &SIP)?;
     assert!(
         matches!(
             codec.decode_read_with_trl(READ, &list),
@@ -115,7 +119,7 @@ fn token_trl_revocation_precedes_decoding_and_expiry() -> TestResult {
     );
     assert!(
         matches!(
-            codec.decode_write_with_trl(WRITE, &TokenRevocationList::default()),
+            codec.decode_write_with_trl(WRITE, &TokenRevocationList::new(&SIP)),
             Err(QuasarError::Expired)
         ),
         "an unlisted expired token should still be reported expired"
@@ -127,7 +131,7 @@ fn token_trl_revocation_precedes_decoding_and_expiry() -> TestResult {
 fn token_trl_rejects_wrong_length_hashes() {
     assert!(
         matches!(
-            TokenRevocationList::parse("\n1234\n"),
+            TokenRevocationList::parse("\n1234\n", &SIP),
             Err(TrlError::TokenHashLength { line: 2, length: 4 })
         ),
         "short hash should be rejected with its line and length"
@@ -138,7 +142,7 @@ fn token_trl_rejects_wrong_length_hashes() {
 fn token_trl_rejects_non_hex_hashes_keeping_the_cause() {
     for entry in ["000000000000000g", "-000000000000001"] {
         let error =
-            TokenRevocationList::parse(entry).expect_err("non-hex digits should be rejected");
+            TokenRevocationList::parse(entry, &SIP).expect_err("non-hex digits should be rejected");
         assert!(
             matches!(error, TrlError::TokenHashDigits { line: 1, .. }),
             "{entry} should report invalid digits"
@@ -151,13 +155,55 @@ fn token_trl_rejects_non_hex_hashes_keeping_the_cause() {
 }
 
 #[test]
+fn application_hash_uses_reference_key_and_utf8() -> TestResult {
+    let list = TokenRevocationList::parse("+café\n", &SIP)?;
+    assert!(
+        !format!("{list:?}").contains("1157726452361532951"),
+        "debug output must not expose application key words"
+    );
+    assert_eq!(
+        list.application_hash(""),
+        0,
+        "empty application must have id zero"
+    );
+    assert_ne!(
+        list.application_hash("app"),
+        list.application_hash("café"),
+        "distinct names should have distinct reference hashes"
+    );
+    assert_eq!(
+        list.application_hash("café"),
+        0x2d0a_7f16_c4e2_63d9,
+        "application id should match the Warp 10 3.5.0 SIPHASH_APPID hash of the UTF-8 name"
+    );
+    let other = TokenRevocationList::parse("", &[0; 16])?;
+    assert_ne!(
+        list.application_hash("app"),
+        other.application_hash("app"),
+        "application id must depend on the application key"
+    );
+    let codec = QuasarCodec::new(&AES, &SIP)?;
+    let mut token = write_record();
+    token.expiry_timestamp = i64::MAX;
+    token.app_name = "café".into();
+    assert!(
+        matches!(
+            codec.decode_write_with_trl(&codec.encode_write(&token)?, &list),
+            Err(QuasarError::ApplicationRevoked)
+        ),
+        "UTF-8 issuer should be revoked"
+    );
+    Ok(())
+}
+
+#[test]
 fn application_revocation_checks_issuer_for_both_token_types() -> TestResult {
     let codec = QuasarCodec::new(&AES, &SIP)?;
     let mut read = read_record();
     read.expiry_timestamp = i64::MAX;
     let mut write = write_record();
     write.expiry_timestamp = i64::MAX;
-    let list = TokenRevocationList::parse("# x\n+app\n")?;
+    let list = TokenRevocationList::parse("# x\n+app\n", &SIP)?;
     assert!(
         matches!(
             codec.decode_read_with_trl(&codec.encode_read(&read)?, &list),
@@ -185,7 +231,7 @@ fn application_revocation_checks_issuer_for_both_token_types() -> TestResult {
 #[test]
 fn application_refresh_rejects_issuance_strictly_before_cutoff() -> TestResult {
     let codec = QuasarCodec::new(&AES, &SIP)?;
-    let mut list = TokenRevocationList::default();
+    let mut list = TokenRevocationList::new(&SIP);
     list.set_application_refresh("app", 100);
     let mut read = read_record();
     read.expiry_timestamp = i64::MAX;
@@ -228,7 +274,7 @@ fn empty_and_missing_issuer_share_application_identity() -> TestResult {
     let mut read = read_record();
     read.expiry_timestamp = i64::MAX;
     read.app_name = None;
-    let list = TokenRevocationList::parse("+\n")?;
+    let list = TokenRevocationList::parse("+\n", &SIP)?;
     assert!(
         matches!(
             codec.decode_read_with_trl(&codec.encode_read(&read)?, &list),
