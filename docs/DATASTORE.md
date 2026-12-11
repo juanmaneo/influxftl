@@ -4,7 +4,7 @@ Warp 10 reads and writes through its own storage (Directory and Store clients, a
 request). `influxftl` replaces storage with InfluxDB 3 and its service credential; configured
 host execution additionally enforces the bounded Quasar principal slice described under Tokens.
 The datastore functions are therefore adapted rather than ported to the letter. This page says
-what a script can rely on.
+what scripts and metadata HTTP callers can rely on.
 
 ## The host contract
 
@@ -57,6 +57,95 @@ sequence (including same-type duplicates), winning position data and metadata, t
 reads, interleaved ticks, multiple encoders, and subsequent update calls. The old global grouping
 fails all three tests. This is not a live Warp 10 oracle or InfluxDB 3 Core check; Core's physical
 replacement behavior remains a P2/P3 validation task.
+
+## HTTP `/api/v0/find`
+
+This endpoint is a bounded port of Warp 10 **3.5.0**, verified by `git show` of
+`EgressFindHandler`, `MetadataSerializer`, `PARSESELECTOR`, `SNAPSHOT` and
+`GTSHelper.buildSelector` / `labelsToString` / `parse` in the reference repository. It uses
+the configured host's existing production `PARSESELECTOR` and `FIND` functions with typed
+stack values. No token, selector, parameter or request body becomes executable input source.
+Both Memory and InfluxDB use their existing authorized directory read APIs.
+
+### Requests and authorization
+
+The path must be exactly `/api/v0/find` (no trailing slash). Like the reference handler,
+it does not restrict the method: normally use GET or POST; HEAD sends the corresponding
+headers and content length without a body, and OPTIONS uses the server's fixed preflight.
+Parameters come from the query and, for POST with `application/x-www-form-urlencoded`,
+the UTF-8 form body. The first value wins; query values precede body values. HTTP form
+encoding decodes `%HH` and `+` as space. Names/values inside the selector have a separate
+percent-encoding layer, as in Warp 10; encode literal `+`, commas, braces, whitespace and `%`
+in those components before form-encoding the whole selector.
+
+A read token is **required**, even for an empty page. `token` takes precedence over the
+case-insensitive `X-Warp10-Token` header, including an empty `token` value (which is invalid).
+Quasar must be configured: unlike the legacy unconfigured script API, this endpoint never
+ignores datastore tokens. Integrity, kind, expiry, startup TRL revocations, `.nofind`, principal
+restrictions, unsupported policies and `.expose` use the same production authorization as
+script FIND. Legacy CAPADD entries, capability grants and the exec bearer cannot substitute.
+Only the standard token header is recognized; configurable Warp 10 header aliases are not ported.
+
+| Parameter | Supported behavior |
+|---|---|
+| `selector` | Required, nonempty. One or more whitespace-separated `class{labels}` selectors, processed in request order. Overlapping selectors can return a series repeatedly. Token constraints replace conflicting caller constraints before pagination. |
+| `gskip` | Signed 64-bit integer; one shared series-skip budget across selectors. Negative values act as zero, matching the HTTP handler (not the stricter script map API). |
+| `limit`, `gcount` | Signed 64-bit result budget shared across selectors. `gcount` overrides `limit`; absent both means no explicit limit. Zero/negative gives an empty result. Both parameters must parse when present. |
+| `showattr` | Presence includes attributes in text, even `showattr=false`. JSON and both script formats always include attributes. |
+| `sortmeta` | Presence sorts text labels and attributes by key, even `sortmeta=false`. Clear WarpScript always sorts labels, as `buildSelector` does. |
+| `format` | Absent or `text`, `json`, `warpscript`, `clearwarpscript`. Other values are explicitly refused, rather than the reference's fallback to text. |
+
+### Responses
+
+- **Text:** one percent-encoded class/label selector per line; `showattr` appends an attribute
+  block (including `{}` when empty). `.owner` and `.producer` are hidden unless `.expose`
+  is present on the token, regardless of its value. `sortmeta` does not sort the result list.
+- **JSON:** an array of metadata objects with `c` (class), `l` (labels), `a` (attributes),
+  `la` (backend last activity). This is **not** the exec stack's GTS JSON; there are no
+  datapoints or IDs. `Content-Type: application/json;charset=utf-8`. Object key order and
+  whitespace are not promised. Current Memory/InfluxDB metadata writes do not maintain Warp 10
+  activity timestamps, so their `la` is normally `0`; the HTTP layer preserves a supplied value.
+- **WarpScript:** one snapshot of an empty metadata-bearing **encoder** per line, using
+  the production wrapper/snapshot encoder and `UNWRAPENCODER`.
+- **Clear WarpScript:** percent-encoded metadata followed by the reference's constant
+  `'0// ' SWAP + ' T' + PARSE 0 GET` expression. Evaluating a line creates a GTS with a dummy
+  Boolean sample at tick `0`, not an empty encoder. The reference `buildSelector` prefix
+  quirk is retained: classes starting with `=` or `~` gain an extra leading `=` on this
+  reconstruction. Use JSON or encoder WarpScript for lossless metadata in that case.
+
+Success is `200`; handler-level successes and failures have `Access-Control-Allow-Origin: *`.
+Missing/unconfigured/invalid/expired/revoked/wrong-kind tokens, denied operations and unsupported
+token policies are `403`. Missing/malformed parameters or selector syntax and unsupported
+request options are `400`. A missing/failing datastore or unsupported scoped backend is `500`.
+Causes remain typed internally; HTTP errors never print token values, token selector/policy
+context, backend messages or interpreter source. Error bodies are plain text, not Jetty HTML.
+Ordinary server framing/encoding rejections occur before this handler and retain their existing
+HTTP behavior.
+
+### Explicit refusals and remaining gaps
+
+`activeafter`, `quietafter`, `showuuid`, `showerrors`, `find.attr.*` and
+`X-Warp10-Find-Attr-*` return `400`. Activity indexing, Warp 10 keyed directory IDs/UUIDs,
+Java stack-trace diagnostics and directory extension attributes are not implemented. Unknown
+parameters also fail rather than implying a supported policy. `showerrors` is never an escape
+hatch for private authorization or backend details. Existing unsupported Quasar policies remain
+fail-closed; this does not add token plugins, quotas, billing, tenant prefixes or periodic TRL reload.
+
+Results are buffered and all-or-error: no partial JSON, streaming iterator, trailing Java
+`# ERROR:` line or directory-side skip optimization. The datastore returns deterministic
+class/label ordering even when pagination is absent; this is not Warp 10's keyed directory ID
+ordering. Each selector is a separate read, not a cross-selector snapshot. To reuse FIND's
+complete authorization, even a zero-count request parses and reads the first selector; unlike
+the reference it can therefore fail for that selector/backend instead of returning an empty
+page immediately after token validation. Text omits the label block when no public labels
+remain, including an identity-only series after redaction; the reference can retain `{}` in
+that last case. There is no response compression or new TLS support.
+
+`crates/influxftl/tests/http_find.rs` exercises the public HTTP server over TCP with generated
+Quasar tokens, Memory and directory simulators. It covers all four encodings, hostile metadata,
+encoding layers, pagination/overlap, form/query/header precedence, identity visibility, label-only
+scope, private authentication/regex/backend failures, empty pages/results, HEAD/CORS and explicit
+refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
 
 ## InfluxDB 3
 
@@ -129,8 +218,9 @@ as deleted. A range of ticks, or a selector that leaves a series of the table, f
 
 ## Tokens
 
-Without a datastore token resolver, tokens deliberately remain ignored. With Quasar configured
-in `HostConfig`, FIND/FETCH require validated read tokens and UPDATE/META/DELETE require
+In scripts without a datastore token resolver, tokens deliberately remain ignored. The new
+HTTP `/api/v0/find` instead requires configured token validation and refuses access without it.
+With Quasar configured in `HostConfig`, script FIND/FETCH require validated read tokens and UPDATE/META/DELETE require
 validated write tokens. Read owner/producer/application restrictions and token label selectors
 match actual labels, never attribute fallbacks. Absence selectors require both the label and
 attribute to be missing. Writes stamp `.owner`,

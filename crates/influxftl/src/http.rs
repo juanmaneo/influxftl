@@ -3,7 +3,8 @@
 //! The HTTP execution endpoint: `POST /api/v0/exec` runs the script of the body and answers the
 //! stack it leaves as JSON (top first), like the endpoint of Warp 10 does; a script that fails
 //! gets a `500` with the line and the message in `X-Warp10-Error-Line` and
-//! `X-Warp10-Error-Message`. `GET /health` answers `200`.
+//! `X-Warp10-Error-Message`. `/api/v0/find` returns metadata using configured Quasar read
+//! authorization (never the exec bearer). `GET /health` answers `200`.
 //!
 //! This is a deliberately small server (one request per connection, `Content-Length` bodies).
 //! `INFLUXFTL_HTTP_BEARER_TOKEN` optionally authenticates execution requests; this endpoint
@@ -25,6 +26,9 @@ use warpscript::datastore::Datastore;
 use crate::HostConfig;
 use crate::exec::{self, ExecutionOptions, ExportBehavior, PathParameter, ScriptError};
 use crate::host::valid_bearer_token;
+
+#[path = "data_api.rs"]
+mod data_api;
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
@@ -320,7 +324,7 @@ impl Response {
         }
     }
 
-    fn write_to(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_head_to(&self, out: &mut dyn Write) -> io::Result<()> {
         write!(out, "HTTP/1.1 {} {}\r\n", self.status, self.reason)?;
         for (name, value) in &self.headers {
             write!(out, "{name}: {value}\r\n")?;
@@ -329,7 +333,11 @@ impl Response {
             out,
             "Content-Length: {}\r\nConnection: close\r\n\r\n",
             self.body.len()
-        )?;
+        )
+    }
+
+    fn write_to(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.write_head_to(out)?;
         out.write_all(&self.body)?;
         out.flush()
     }
@@ -667,6 +675,9 @@ fn route(
             line_numbers_header,
         );
     }
+    if target_path == "/api/v0/find" {
+        return Ok(data_api::response(request, datastore, host_config));
+    }
     match (request.method.as_str(), target_path) {
         (_, "/api/v0/check") => Ok(Response {
             status: 200,
@@ -701,6 +712,8 @@ fn handle_configured(
         let mut reader = BufReader::new(&mut *connection);
         read_request(&mut reader, host_config)
     };
+    let find_head_only = matches!(&request, Ok(IncomingRequest::Routed(incoming))
+        if incoming.method == "HEAD" && path_without_query(&incoming.path) == "/api/v0/find");
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => rejection_response(&rejection),
@@ -708,7 +721,12 @@ fn handle_configured(
         Ok(IncomingRequest::Routed(request)) => route(&request, datastore, host_config)
             .unwrap_or_else(|rejection| rejection_response(&rejection)),
     };
-    response.write_to(connection)
+    if find_head_only {
+        response.write_head_to(connection)?;
+        connection.flush()
+    } else {
+        response.write_to(connection)
+    }
 }
 
 /// Whether exactly one well-formed bearer credential matches the configured secret.

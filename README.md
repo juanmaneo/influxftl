@@ -8,9 +8,9 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 
 - All 2193 Warp 10 function names are registered. Per-function status: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 - Registered does not mean identical. Known differences: [docs/DIVERGENCES.md](docs/DIVERGENCES.md).
-- Not a full network replacement. The HTTP endpoints are `POST /api/v0/exec`, `/api/v0/check` and `GET /health`. There is no `/api/v0/update` or `/api/v0/find`: scripts write with `UPDATE` and read with `FETCH` and `FIND`.
+- Not a full network replacement. The HTTP endpoints are `POST /api/v0/exec`, `/api/v0/find`, `/api/v0/check` and `GET /health`. The metadata endpoint requires configured Quasar authentication; its supported Warp 10 3.5.0 parameters, four output encodings and explicit refusals are documented in [docs/DATASTORE.md](docs/DATASTORE.md#http-apiv0find). There is no `/api/v0/update` or `/api/v0/fetch`: scripts write with `UPDATE` and read datapoints with `FETCH`.
 - Not ported: the Warp 10 storage engine, Datalog, Plasma, the runner service, HFiles, full Warp 10 token-policy parity, on-disk macro repositories, remote WarpFleet, and Java-only features (`JAVA`, Py4J, class-loader `EXT`), which are absent or refused.
-- Configured Quasar tokens enforce read/write identities, label restrictions, expiry and startup revocations. Full token-policy parity and automatic revocation reload are unfinished. Without Quasar configuration, datastore tokens are still ignored.
+- Configured Quasar tokens enforce read/write identities, label restrictions, expiry and startup revocations. Full token-policy parity and automatic revocation reload are unfinished. Without Quasar configuration, script datastore tokens are still ignored; the new HTTP `/api/v0/find` instead refuses access.
 
 ## 2. Architecture
 
@@ -33,7 +33,7 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 | Location | `hhcode`. `0x0145014501450145` when absent |
 | Elevation (mm) | `elevation`. `i64::MIN` when absent |
 | Attributes | Rows of table `_influxftl_series`. The latest row of a series is current |
-| Datastore token | With Quasar configured: read/write principals and label-only access constraints, with unsupported policies refused (below). Without it: deliberately accepted and ignored. InfluxDB 3 itself authenticates with `INFLUXDB3_AUTH_TOKEN` |
+| Datastore token | With Quasar configured: read/write principals and label-only access constraints, with unsupported policies refused (below). Without it: script tokens are deliberately ignored; HTTP `/api/v0/find` refuses access. InfluxDB 3 itself authenticates with `INFLUXDB3_AUTH_TOKEN` |
 
 **Limits on InfluxDB 3:**
 
@@ -166,7 +166,7 @@ Configuring Quasar installs a **separate datastore token resolver** on every hos
 
 - **No TLS.** The built-in server speaks plain HTTP. Listen on loopback, or put a TLS-terminating proxy in front. A non-loopback listener refuses to start without `INFLUXFTL_HTTP_BEARER_TOKEN`.
 - **The bearer token protects only `/api/v0/exec`.** `/api/v0/check` and `/health` stay public. The token is not a Warp 10 token and grants no capabilities.
-- **Datastore authorization is opt-in and bounded.** Quasar-configured host execution enforces the principal slice above and refuses unsupported policies. Without Quasar it deliberately ignores datastore tokens. Do not expose an unconfigured or mixed permissive/configured datastore as tenant-isolated.
+- **Datastore authorization is bounded.** Quasar-configured host execution enforces the principal slice above and refuses unsupported policies. `/api/v0/find` requires a validated Quasar read token via `X-Warp10-Token` or the `token` parameter; without Quasar it returns `403`, never permissive metadata. Prefer the header because query/form credentials may appear in proxy logs. The exec bearer and capability grants do not authorize this data endpoint. Scripts without Quasar still deliberately ignore datastore tokens: do not expose an unconfigured or mixed permissive/configured datastore as tenant-isolated.
 - **Capabilities are grants, not authentication.** `INFLUXFTL_CAPABILITIES` applies to every script that the process runs.
 - **InfluxDB 3 over plain HTTP.** The client refuses `https://` rather than downgrading it. Use a trusted network or a TLS-terminating proxy, because `INFLUXDB3_AUTH_TOKEN` travels on that connection.
 - **Request headers.** `X-Warp10-ExposeHeaders: <symbol>` puts the request headers into that symbol. The older `X-Warp10-Expose-Headers` spelling also works. `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Warp10-Capabilities` are never exposed.
