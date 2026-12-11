@@ -10,7 +10,7 @@ use crate::encoder::{EncodedValue, GtsEncoder};
 use crate::error::Error;
 use crate::gts::{NO_ELEVATION, NO_LOCATION};
 use crate::selector::{SelectorFailure, parse_selector_tokens};
-use crate::valueparse::{ParseError, parse_value};
+use crate::valueparse::{ParseError, ValueMode, parse_value_with_mode};
 
 /// One parsed line: the datapoint and, unless it continues the previous series, the class
 /// name and labels of its series.
@@ -84,6 +84,21 @@ pub fn parse_line(
     last: Option<&GtsEncoder>,
     line: &str,
     now: i64,
+) -> Result<ParsedLine, LineError> {
+    parse_line_with_mode(last, line, now, ValueMode::Extended)
+}
+
+/// Parse one GTS line, selecting value syntax at the actual parsed value boundary.
+/// Scalar mode never invokes nested/binary decoders or extended value conversions, even when
+/// the class name contains literal closing braces. Metadata and continuation syntax are shared.
+///
+/// # Errors
+/// Malformed line or unsupported value syntax, with UTF-16 offsets and typed causes.
+pub fn parse_line_with_mode(
+    last: Option<&GtsEncoder>,
+    line: &str,
+    now: i64,
+    mode: ValueMode,
 ) -> Result<ParsedLine, LineError> {
     let s: Vec<u16> = line.encode_utf16().collect();
     let continuation = s.first() == Some(&('=' as u16));
@@ -206,7 +221,7 @@ pub fn parse_line(
             metadata = Some((name, labels));
         }
     }
-    let value = parse_value(&text(&s[idx..])).map_err(|pe| {
+    let value = parse_value_with_mode(&text(&s[idx..]), mode).map_err(|pe| {
         LineError::Parse(ParseError {
             message: pe.message,
             offset: idx + pe.offset,

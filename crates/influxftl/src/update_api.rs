@@ -10,13 +10,66 @@ use warpscript::encoder::{EncodedValue, GtsEncoder};
 use warpscript::finite::{NotFinite, ensure_finite};
 use warpscript::functions::runtime::current_time;
 use warpscript::gts::{GeoTimeSerie, Metadata};
-use warpscript::gtsparse::{LineError, parse_line};
+use warpscript::gtsparse::{LineError, parse_line_with_mode};
+use warpscript::valueparse::ValueMode;
 
 use super::{Request, Response, decode_url_component};
 use crate::HostConfig;
 
 const UPDATE_PATH: &str = "/api/v0/update";
 const MAX_VALUE: usize = 65_536;
+const MAX_POINTS: usize = 2048;
+const MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
+
+// Accounting includes conservative allowances for containers, spare vector capacity and map
+// entries, not just payload length. The input body and transient parser allocations are separate.
+const POINT_ALLOCATION: usize = 1024;
+const METADATA_ALLOCATION: usize = 512;
+const MAP_ENTRY_ALLOCATION: usize = 256;
+
+#[derive(Default)]
+struct BufferBudget {
+    points: usize,
+    expanded_bytes: usize,
+}
+
+impl BufferBudget {
+    fn reserve(
+        &mut self,
+        metadata: &Metadata,
+        scalar: &warpscript::Value,
+        has_attributes: bool,
+    ) -> Result<(), UpdateError> {
+        if self.points == MAX_POINTS {
+            return Err(UpdateError::PointBudget);
+        }
+        // Metadata and the scalar already passed their individual limits. Charge every retained
+        // clone, including inherited attributes on continuations and explicit attribute snapshots.
+        let metadata_bytes = metadata.name.as_ref().map_or(0, String::len)
+            + metadata
+                .labels
+                .iter()
+                .chain(&metadata.attributes)
+                .map(|(name, text)| MAP_ENTRY_ALLOCATION + name.len() + text.len())
+                .sum::<usize>();
+        let value_bytes = match scalar {
+            warpscript::Value::String(text) => text.len(),
+            _ => 0,
+        };
+        let snapshot_bytes = if has_attributes {
+            METADATA_ALLOCATION + metadata_bytes
+        } else {
+            0
+        };
+        let required = POINT_ALLOCATION + metadata_bytes + value_bytes + snapshot_bytes;
+        if required > MAX_EXPANDED_BYTES - self.expanded_bytes {
+            return Err(UpdateError::ExpandedBudget);
+        }
+        self.points += 1;
+        self.expanded_bytes += required;
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 enum UpdateError {
@@ -56,6 +109,10 @@ enum UpdateError {
     AttributeCollision,
     #[error("update value too large")]
     ValueSize,
+    #[error("Update point budget exceeded.")]
+    PointBudget,
+    #[error("Update expanded buffer budget exceeded.")]
+    ExpandedBudget,
     #[error("Update failed.")]
     Backend(#[source] warpscript::Error),
 }
@@ -65,6 +122,7 @@ impl UpdateError {
         let (status, reason) = match self {
             Self::MissingToken | Self::Unconfigured | Self::Authorization(_) => (403, "Forbidden"),
             Self::Method => (405, "Method Not Allowed"),
+            Self::PointBudget | Self::ExpandedBudget => (413, "Payload Too Large"),
             Self::Backend(_) => (500, "Internal Server Error"),
             _ => (400, "Bad Request"),
         };
@@ -209,34 +267,7 @@ fn validate_location(line: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn validate_value(
-    line: &str,
-    has_metadata: bool,
-    value: &EncodedValue,
-) -> Result<warpscript::Value, UpdateError> {
-    // parse_line has already validated separators. Locate only the raw value prefix so extended
-    // value encoders cannot be silently coerced into one of the four storage scalar types.
-    let after_time = line
-        .split_once(' ')
-        .map_or("", |(_, rest)| rest.trim_start_matches(' '));
-    let raw_value = if has_metadata {
-        let after_labels = after_time.split_once('}').map_or("", |(_, rest)| rest);
-        if after_labels.starts_with('{') {
-            after_labels
-                .split_once('}')
-                .map_or("", |(_, rest)| rest.trim_start_matches(' '))
-        } else {
-            after_labels.trim_start_matches(' ')
-        }
-    } else {
-        after_time
-    };
-    if ["HH:", "Q:"]
-        .iter()
-        .any(|prefix| raw_value.starts_with(prefix))
-    {
-        return Err(UpdateError::Unsupported("extended or binary values"));
-    }
+fn validate_value(value: &EncodedValue) -> Result<warpscript::Value, UpdateError> {
     let scalar = value.to_value();
     // Decimal and IEEE inputs both become datastore DOUBLE values. Validate that conversion
     // once, at the shared scalar boundary, including decimal-to-double overflow.
@@ -286,6 +317,7 @@ fn update(
     let mut previous: Option<GtsEncoder> = None;
     let mut series = Vec::new();
     let mut attributes = Vec::new();
+    let mut budget = BufferBudget::default();
     // Buffered validation is intentional: malformed later lines must not commit a valid prefix.
     for raw_line in text.split(['\r', '\n']) {
         let line = raw_line.trim_matches(|character| character <= '\u{20}');
@@ -293,8 +325,9 @@ fn update(
             continue;
         }
         validate_location(line)?;
-        let parsed = parse_line(previous.as_ref(), line, now).map_err(parse_failure)?;
-        let scalar = validate_value(line, parsed.metadata.is_some(), &parsed.point.3)?;
+        let parsed = parse_line_with_mode(previous.as_ref(), line, now, ValueMode::Scalar)
+            .map_err(parse_failure)?;
+        let scalar = validate_value(&parsed.point.3)?;
         let mut encoder = previous.take().unwrap_or_else(|| GtsEncoder::new(0));
         if let Some((name, labels)) = parsed.metadata {
             let mut identity = Metadata {
@@ -308,6 +341,7 @@ fn update(
                 encoder.metadata = identity;
             }
         }
+        let has_attributes = parsed.attributes.is_some();
         if let Some(values) = parsed.attributes {
             if !parse_attributes {
                 return Err(UpdateError::Unsupported(
@@ -320,9 +354,12 @@ fn update(
                 return Err(UpdateError::Unsupported("empty-valued attributes"));
             }
             encoder.metadata.attributes = values;
-            attributes.push(encoder.metadata.clone());
         }
         validate_metadata(&encoder.metadata)?;
+        budget.reserve(&encoder.metadata, &scalar, has_attributes)?;
+        if has_attributes {
+            attributes.push(encoder.metadata.clone());
+        }
         let (tick, location, elevation, _) = parsed.point;
         // A GTS is homogeneous. One point per series preserves every cross-type replacement in
         // input order without grouping types or coercing values through the script evaluator.

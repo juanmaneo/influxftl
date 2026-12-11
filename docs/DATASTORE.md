@@ -200,7 +200,9 @@ quota, plugin, replication or token-policy parity.
 
 ### Supported text and headers
 
-The existing public `warpscript::gtsparse::parse_line` parses:
+Ingress uses the public `warpscript::gtsparse::parse_line_with_mode` with
+`ValueMode::Scalar`, sharing metadata/continuation parsing and
+`valueparse::parse_value_with_mode` with the evaluator. For example:
 
 ```text
 10/48.0:2.0/123 cpu{host=a}{unit=percent} 42
@@ -237,6 +239,33 @@ The existing public `warpscript::gtsparse::parse_line` parses:
   key/value total 2,048 UTF-16 units plus the reference's reserved identity allowance (91);
   attribute key/value total 8,192 UTF-16 units. Metadata is checked on every line, not only above
   the reference's fast-path threshold. These are deliberately conservative safety checks.
+- Scalar mode selects value syntax at the parser's actual value boundary, not by scanning for the
+  first closing brace. Literal class names such as `cpu}x` remain legal, but cannot bypass extended
+  value refusal. Nested encoders, `HH:`, `Q:` and binary values are rejected before recursive
+  parsing, decoding or conversion can hide their original type or non-finite inputs. Quoted strings
+  containing those prefixes remain ordinary text. The default `parse_line` and `parse_value` APIs
+  retain Extended mode for existing evaluator callers.
+
+### Buffered-ingress budgets
+
+Two additional fixed limits deliberately bound this adapter's whole-request buffering, unlike the
+reference's streaming ingress:
+
+- At most **2,048 input datapoints**, counting continuations and repeated ticks even when they would
+  overwrite a buffered point.
+- At most **8 MiB of cumulative expanded-buffer accounting**. Every point charges 1,024 bytes for
+  containers/spare capacity, plus class UTF-8 bytes, plus **256 bytes + key UTF-8 bytes + value UTF-8
+  bytes for every label and attribute**, plus string-scalar UTF-8 bytes. Inherited attributes are
+  charged again on every continuation. Each explicit attribute replacement additionally charges
+  512 bytes plus that same class/label/attribute charge for its retained metadata snapshot.
+
+The budget is reserved after individual line limits are validated, **before cloning metadata into
+retained point/snapshot buffers or allocating/pushing the point**. Both budgets apply cumulatively
+across the request and are not reset by a class/type change. Exceeding either returns `413` with
+`Update point budget exceeded.` or `Update expanded buffer budget exceeded.` and performs no writes.
+These are accounting allowances, not an exact process RSS limit: input-body storage (separately
+bounded at 64 MiB), current parsed metadata and other transient parser allocations are outside this
+expanded-buffer accounting.
 
 ### Responses, explicit refusals and failure semantics
 
@@ -281,7 +310,9 @@ snapshot. Input buffering also consumes more memory than the reference's streami
 `crates/influxftl/tests/http_update.rs` drives the configured public TCP server, generated Quasar
 credentials, Memory, a refusing backend and the real `InfluxDatastore` + `HttpTransport` against a
 wire-level backend mock. It covers all ordered scalar type pairs, identities, continuations,
-attributes, gzip, timeshift, request clocks, revocation, failures, limits and refusals. The wire
+attributes, gzip, timeshift, request clocks, revocation, failures, limits and refusals. Scalar-mode
+regressions use literal closing braces and shallow nested values; budget regressions use small
+bodies with dense attributes, not process-crashing recursion or GiB allocation probes. The wire
 check verifies ordered line protocol, stamped metadata and `accept_partial=false`. No database
 is provisioned and no live Core/Warp 10 oracle run is claimed for this endpoint.
 

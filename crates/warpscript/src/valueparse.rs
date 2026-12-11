@@ -90,14 +90,34 @@ const COLON: u16 = b':' as u16;
 const OPEN: u16 = b'[' as u16;
 const CLOSE: u16 = b']' as u16;
 
-/// `GTSHelper.parseValue` of `text`.
-pub fn parse_value(text: &str) -> Result<EncodedValue, ParseError> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    parse_units(&units)
+/// Which input value syntaxes may be interpreted. Scalar mode excludes conversions and
+/// recursive/binary encoders, rather than parsing them and checking their output type later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ValueMode {
+    /// Warp 10's full value syntax, including nested encoders and special conversions.
+    Extended,
+    /// Only numbers, booleans and quoted strings. Floating-point finiteness is checked by the
+    /// caller at its boundary, not by the evaluator's input parser.
+    Scalar,
 }
 
-fn parse_units(s: &[u16]) -> Result<EncodedValue, ParseError> {
-    parse(s).map_err(|failure| match failure {
+/// `GTSHelper.parseValue` of `text`, using the full Warp 10 value syntax.
+pub fn parse_value(text: &str) -> Result<EncodedValue, ParseError> {
+    parse_value_with_mode(text, ValueMode::Extended)
+}
+
+/// Parse a value using the selected syntax without invoking disabled extended conversions.
+///
+/// # Errors
+/// Malformed or unsupported value syntax, with UTF-16 offsets and original typed causes.
+pub fn parse_value_with_mode(text: &str, mode: ValueMode) -> Result<EncodedValue, ParseError> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    parse_units(&units, mode)
+}
+
+fn parse_units(s: &[u16], mode: ValueMode) -> Result<EncodedValue, ParseError> {
+    parse(s, mode).map_err(|failure| match failure {
         Failure::Parse(error) => error,
         Failure::Other(cause) => ParseError::caused("Cannot parse value.", 0, cause),
     })
@@ -150,7 +170,7 @@ fn parse_long_text(s: &str) -> Result<i64, Error> {
     }
 }
 
-fn parse(s: &[u16]) -> Result<EncodedValue, Failure> {
+fn parse(s: &[u16], mode: ValueMode) -> Result<EncodedValue, Failure> {
     let first = char_at(s, 0)?;
     let last = s.last().copied().unwrap_or_default();
     let is = |c: u16, ascii: u8| c == u16::from(ascii);
@@ -178,30 +198,35 @@ fn parse(s: &[u16]) -> Result<EncodedValue, Failure> {
     {
         return Ok(EncodedValue::Boolean(false));
     }
-    if starts_with(s, "HH:") {
-        let colon = index_of(s, COLON, 3)
-            .ok_or_else(|| ParseError::new("Invalid value for lat,lon conversion to HHCode.", 0))?;
-        let lat = parse_double_text(&text(sub(s, 3, colon)))
-            .map_err(|cause| ParseError::caused("Cannot parse latitude.", 3, cause))?;
-        let lon = parse_double_text(&text(sub(s, colon + 1, s.len())))
-            .map_err(|cause| ParseError::caused("Cannot parse longitude.", colon + 1, cause))?;
-        return Ok(EncodedValue::Long(to_geoxp_point(lat, lon)));
-    }
-    if starts_with(s, "Q:") {
-        return Ok(EncodedValue::Long(parse_quaternion(s)?));
-    }
-    if is(first, b'[') {
-        return Ok(EncodedValue::Bytes(parse_encoder(s)?.into()));
-    }
-    if starts_with(s, "b64:") {
-        return Ok(EncodedValue::Bytes(
-            decode_base64_lenient(&text(sub(s, 4, s.len()))).into(),
-        ));
-    }
-    if starts_with(s, "hex:") {
-        return Ok(EncodedValue::Bytes(
-            hex_decode(&text(sub(s, 4, s.len())))?.into(),
-        ));
+    // Scalar input has no path to parse_encoder/nested or to a conversion which could erase
+    // non-finite input (for example HH:NaN:2 becoming an integer HHCode).
+    if mode == ValueMode::Extended {
+        if starts_with(s, "HH:") {
+            let colon = index_of(s, COLON, 3).ok_or_else(|| {
+                ParseError::new("Invalid value for lat,lon conversion to HHCode.", 0)
+            })?;
+            let lat = parse_double_text(&text(sub(s, 3, colon)))
+                .map_err(|cause| ParseError::caused("Cannot parse latitude.", 3, cause))?;
+            let lon = parse_double_text(&text(sub(s, colon + 1, s.len())))
+                .map_err(|cause| ParseError::caused("Cannot parse longitude.", colon + 1, cause))?;
+            return Ok(EncodedValue::Long(to_geoxp_point(lat, lon)));
+        }
+        if starts_with(s, "Q:") {
+            return Ok(EncodedValue::Long(parse_quaternion(s)?));
+        }
+        if is(first, b'[') {
+            return Ok(EncodedValue::Bytes(parse_encoder(s)?.into()));
+        }
+        if starts_with(s, "b64:") {
+            return Ok(EncodedValue::Bytes(
+                decode_base64_lenient(&text(sub(s, 4, s.len()))).into(),
+            ));
+        }
+        if starts_with(s, "hex:") {
+            return Ok(EncodedValue::Bytes(
+                hex_decode(&text(sub(s, 4, s.len())))?.into(),
+            ));
+        }
     }
     let string = text(s);
     if is(first, b':') {
@@ -332,7 +357,7 @@ fn value_end(s: &[u16], from: usize, end: usize, end_value: usize) -> usize {
 
 /// The value of `s[from..to]`, its errors shifted to offsets in `s`.
 fn nested(s: &[u16], from: usize, to: usize) -> Result<EncodedValue, ParseError> {
-    parse_units(sub(s, from, to)).map_err(|mut error| {
+    parse_units(sub(s, from, to), ValueMode::Extended).map_err(|mut error| {
         error.offset += from;
         error
     })

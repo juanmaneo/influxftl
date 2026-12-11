@@ -988,6 +988,161 @@ fn interleaved_series_and_calls_preserve_replacements_without_attribute_leakage(
     Ok(())
 }
 
+#[test]
+fn scalar_refusal_uses_the_actual_value_boundary_even_with_literal_closing_braces() -> TestResult {
+    for metadata in [
+        "cpu}x{}",
+        "cpu%7Dx{}",
+        "cpu{}",
+        "cpu}x{}{unit=percent}",
+        "cpu%7Dx{}{unit=percent}",
+        "cpu{}{unit=percent}",
+    ] {
+        for value in [
+            "HH:1:2",
+            "HH:NaN:2",
+            "HH:Infinity:2",
+            "HH:-Infinity:2",
+            "Q:1:0:0:0",
+            "hex:ff",
+            "b64:YQ==",
+            ":custom",
+        ] {
+            let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+            let response = update(&store, &format!("1// safe{{}} 1\n2// {metadata} {value}"))?;
+            assert_status(&response, "400 Bad Request");
+            assert_eq!(
+                body(&response)?,
+                "invalid update line",
+                "unsupported syntax must be refused by the parser before extended conversion"
+            );
+            assert!(
+                store.find(&selectors())?.is_empty(),
+                "a malformed value must not commit the valid prefix"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shallow_valid_nested_values_are_refused_by_scalar_parsing_not_after_encoding() -> TestResult {
+    // Small depths are safe with the old parser too. Its post-encoding rejection has a
+    // different public response; no stack-overflow probe is needed to establish the boundary.
+    for depth in [1, 2, 4, 8] {
+        let nested = format!("{}1{}", "[ ".repeat(depth), " ]".repeat(depth));
+        for metadata in ["cpu{}", "cpu}x{}", "cpu{}{unit=percent}"] {
+            let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+            let response = update(&store, &format!("1// safe{{}} 1\n2// {metadata} {nested}"))?;
+            assert_status(&response, "400 Bad Request");
+            assert_eq!(
+                body(&response)?,
+                "invalid update line",
+                "nested syntax must be rejected before recursive parsing/encoding"
+            );
+            assert!(
+                store.find(&selectors())?.is_empty(),
+                "nested values must not leave an accepted prefix"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_braces_and_quoted_extended_prefixes_remain_valid_scalar_data() -> TestResult {
+    for value in [
+        "HH:NaN:2",
+        "Q:1:0:0:0",
+        "[ [ 1 ] ]",
+        "hex:ff",
+        "b64:YQ==",
+        ":custom",
+    ] {
+        let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+        let response = update(
+            &store,
+            &format!("1// cpu}}x{{}}{{unit=percent}} '{value}'\n=2// '{value}'"),
+        )?;
+        assert_status(&response, "200 OK");
+        let fetched = store.fetch(&request(Some(Type::String)))?;
+        assert_eq!(fetched[0].metadata.name.as_deref(), Some("cpu}x"));
+        assert_eq!(
+            fetched[0].value_at(0),
+            Value::from(value),
+            "quoted syntax must stay literal text"
+        );
+        assert_eq!(fetched[0].ticks, [2, 1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn point_budget_is_checked_before_buffering_or_mutating_storage() -> TestResult {
+    for points in [2048, 2049] {
+        let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+        let text = format!("1// cpu{{}} 1\n{}", "=1// 2\n".repeat(points - 1));
+        let response = update(&store, &text)?;
+        if points == 2048 {
+            assert_status(&response, "200 OK");
+            assert_eq!(
+                store.fetch(&request(None))?[0].value_at(0),
+                Value::Long(2),
+                "the allowed boundary must retain replacement order"
+            );
+        } else {
+            assert_status(&response, "413 Payload Too Large");
+            assert_eq!(body(&response)?, "Update point budget exceeded.");
+            assert!(
+                store.find(&selectors())?.is_empty(),
+                "the entire over-budget request must be refused before writes"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expanded_budget_charges_inherited_attributes_and_explicit_metadata_snapshots() -> TestResult {
+    // Dense, individually small entries exercise map-allocation charges with a small body and
+    // only a few MiB of allocations even before the fix, not the multi-GiB review reproducer.
+    let entries = (0..1000)
+        .map(|index| format!("a{index}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (text, accepted) in [
+        (
+            format!("1// cpu{{}}{{{entries}}} 1\n{}", "=1// 2\n".repeat(29)),
+            true,
+        ),
+        (
+            format!("1// cpu{{}}{{{entries}}} 1\n{}", "=1// 2\n".repeat(39)),
+            false,
+        ),
+        (format!("1// cpu{{}}{{{entries}}} 1\n").repeat(15), true),
+        (format!("1// cpu{{}}{{{entries}}} 1\n").repeat(22), false),
+    ] {
+        let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+        let response = update(&store, &text)?;
+        if accepted {
+            assert_status(&response, "200 OK");
+            assert_eq!(
+                store.find(&selectors())?[0].attributes.len(),
+                1000,
+                "under-budget requests must retain every attribute"
+            );
+        } else {
+            assert_status(&response, "413 Payload Too Large");
+            assert_eq!(body(&response)?, "Update expanded buffer budget exceeded.");
+            assert!(
+                store.find(&selectors())?.is_empty(),
+                "neither datapoints nor attribute replacements may be written before the budget check"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn backend_request(stream: &mut TcpStream) -> io::Result<String> {
     let mut reader = BufReader::new(stream);
     let mut request_text = String::new();
