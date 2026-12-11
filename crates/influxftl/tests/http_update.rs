@@ -1026,6 +1026,48 @@ fn scalar_refusal_uses_the_actual_value_boundary_even_with_literal_closing_brace
 }
 
 #[test]
+fn empty_binary_and_null_like_values_never_reach_storage_or_delete_existing_points() -> TestResult {
+    for value in ["hex:", "b64:", "[ ]", "[! ]", "null", "NULL"] {
+        for prefix in ["1// cpu{}", "=1//", "1//"] {
+            let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+            assert_status(&update(&store, "1// cpu{}{unit=original} 7")?, "200 OK");
+            let response = update(
+                &store,
+                &format!("2// cpu{{}}{{unit=changed}} 2\n{prefix} {value}"),
+            )?;
+            assert_status(&response, "400 Bad Request");
+            assert_eq!(
+                body(&response)?,
+                "invalid update line",
+                "unsupported values must be refused before any binary/delete-marker conversion"
+            );
+            let fetched = store.fetch(&request(None))?;
+            assert_eq!(fetched.len(), 1, "no series may be added or removed");
+            assert_eq!(
+                fetched[0].ticks,
+                [1],
+                "the valid prefix must not be written"
+            );
+            assert_eq!(
+                fetched[0].value_at(0),
+                Value::Long(7),
+                "the existing point must not be replaced or deleted"
+            );
+            assert_eq!(
+                fetched[0]
+                    .metadata
+                    .attributes
+                    .get("unit")
+                    .map(String::as_str),
+                Some("original"),
+                "the refused request must not replace stored attributes"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shallow_valid_nested_values_are_refused_by_scalar_parsing_not_after_encoding() -> TestResult {
     // Small depths are safe with the old parser too. Its post-encoding rejection has a
     // different public response; no stack-overflow probe is needed to establish the boundary.

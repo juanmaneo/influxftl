@@ -164,7 +164,9 @@ Quasar tokens, Memory and directory simulators. It covers all four encodings, ho
 encoding layers, pagination/overlap, form/query/header precedence, identity visibility, label-only
 scope, private authentication/regex/backend failures, authentication-before-selector errors,
 empty pages without directory access, original label-block preservation, HEAD/CORS (including
-early rejections) and explicit refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
+early rejections) and explicit refusals. The optional `influxdb3` integration target also runs
+an authenticated UPDATE → FIND → FETCH flow on disposable Core. This is not a live Warp 10
+comparison of this endpoint.
 
 ## HTTP `/api/v0/fetch`
 
@@ -290,9 +292,10 @@ Server-level framing/encoding failures retain the existing server error/header b
   These caveats are not claims of full EgressFetchHandler compatibility.
 
 `crates/influxftl/tests/http_fetch.rs` exercises the public HTTP server over TCP, with Quasar
-credentials, Memory and backend simulators. This is source-verified support, not a live Warp 10
-or live InfluxDB conformance claim. No private tests, production test hooks, generated executable
-source or coverage exclusions are used.
+credentials, Memory and backend simulators. The optional `influxdb3` integration target checks
+homogeneous text/fulltext/raw output, time/count bounds and mixed-type refusal on disposable
+Core. These checks are not live Warp 10 endpoint comparisons or persisted-history validation.
+No private tests, production test hooks, generated executable source or coverage exclusions are used.
 
 ## HTTP `POST /api/v0/update`
 
@@ -441,8 +444,10 @@ wire-level backend mock. It covers all ordered scalar type pairs, identities, co
 attributes, gzip, timeshift, request clocks, revocation, failures, limits and refusals. Scalar-mode
 regressions use literal closing braces and shallow nested values; budget regressions use small
 bodies with dense attributes, not process-crashing recursion or GiB allocation probes. The wire
-check verifies ordered line protocol, stamped metadata and `accept_partial=false`. No database
-is provisioned and no live Core/Warp 10 oracle run is claimed for this endpoint.
+check verifies ordered line protocol, stamped metadata and `accept_partial=false`. The optional
+`influxdb3` integration target verifies same-tick replacement, encoded strings, scoped identities,
+attribute replacement and private authentication failures on disposable Core. It reuses the
+`influxftl_it` database; this is not a live Warp 10 endpoint comparison.
 
 ## InfluxDB 3
 

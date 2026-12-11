@@ -1053,3 +1053,89 @@ fn text_keeps_original_label_block_when_only_hidden_identities_remain() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn malformed_parameter_names_are_rejected_in_queries_and_form_bodies() -> TestResult {
+    let host = configured()?;
+    let datastore = store()?;
+    let token = codec()?.encode_read(&reader())?;
+    for name in ["%", "%0", "%Q0", "%0Q", "%FF"] {
+        let parameters = format!("selector=cpu%7B%7D&{name}=private-parameter-sentinel");
+        for (method, path, request_body) in [
+            ("GET", format!("/api/v0/find?{parameters}"), ""),
+            ("POST", "/api/v0/find".to_owned(), parameters.as_str()),
+        ] {
+            let response = exchange(
+                &host,
+                Some(&datastore),
+                method,
+                &path,
+                &format!(
+                    "X-Warp10-Token: {token}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                ),
+                request_body,
+            )?;
+            assert_status(&response, "400 Bad Request");
+            assert_eq!(
+                body(&response)?,
+                "invalid URL encoding in find parameters",
+                "malformed names must fail during HTTP parameter decoding"
+            );
+            assert!(!response.contains(&token));
+            assert!(!response.contains("private-parameter-sentinel"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn authenticated_inner_selector_errors_are_rejected_without_echoing_input() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for selector in [
+        "cpu{private-selector-sentinel}",
+        "%GG{}",
+        "cpu{%GG=value}",
+        "cpu{host=%GG}",
+    ] {
+        let response = find(&format!("selector={}", url_encode(selector)), &token)?;
+        assert_status(&response, "400 Bad Request");
+        assert_eq!(
+            body(&response)?,
+            "invalid find selector",
+            "valid HTTP encoding must reach the selector parser's own decoding/syntax error"
+        );
+        assert!(!response.contains(&token));
+        assert!(!response.contains("private-selector-sentinel"));
+        assert!(!response.contains("%GG"));
+    }
+    Ok(())
+}
+
+#[test]
+fn positive_limits_stop_inside_a_directory_result_and_before_later_selectors() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    // The first selector returns cpu and ram within this token's scope. Its first result
+    // exhausts the count, so the remaining metadata and malformed second selector are ignored.
+    for pagination in ["gcount=1", "limit=1", "limit=2&gcount=1"] {
+        let response = find(
+            &format!("selector=~.*%7B%7D+invalid-selector&format=json&{pagination}"),
+            &token,
+        )?;
+        assert_status(&response, "200 OK");
+        let result: serde_json::Value = serde_json::from_str(body(&response)?)?;
+        let entries = result.as_array().ok_or(TestError::UnexpectedValue)?;
+        assert_eq!(
+            entries.len(),
+            1,
+            "the count must stop before emitting the second scoped directory result"
+        );
+        assert_eq!(
+            entries[0]["c"], "cpu",
+            "the first authorized series is retained"
+        );
+        assert_eq!(entries[0]["l"]["tenant"], "north");
+        assert!(entries[0]["l"].get(".owner").is_none());
+        assert!(entries[0]["l"].get(".producer").is_none());
+    }
+    Ok(())
+}

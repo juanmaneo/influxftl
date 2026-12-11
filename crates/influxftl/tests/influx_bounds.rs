@@ -9,6 +9,12 @@ use influxftl::influx::transport::{Row, Transport};
 use influxftl::influx::{InfluxDatastore, InfluxError};
 use warpscript::Value;
 use warpscript::datastore::{Datastore, FetchRequest, Selector};
+use warpscript::datastore_auth::{
+    AuthorizationError, DatastoreTokenResolver, ReadOperation, ReadPrincipal,
+};
+use warpscript::error::datastore::DatastoreError;
+use warpscript::error::text::TextError;
+use warpscript::quasar::{QuasarCodec, ReadToken, WriteToken};
 
 const FIRST_TICK: i64 = -9_223_372_036_854_776;
 const LAST_TICK: i64 = 9_223_372_036_854_775;
@@ -204,4 +210,159 @@ fn boundaries_use_mathematical_edges_even_outside_storage() -> Result<(), Box<dy
         );
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFault {
+    Schema,
+    Directory,
+    Points,
+    Scope,
+}
+
+#[derive(Debug)]
+struct FaultyStore(ReadFault);
+
+impl Transport for FaultyStore {
+    fn query(&self, sql: &str) -> Result<Vec<Row>, InfluxError> {
+        let fails = match self.0 {
+            ReadFault::Schema => sql.contains("information_schema.columns"),
+            ReadFault::Directory => sql.starts_with("SELECT DISTINCT"),
+            ReadFault::Points => sql.contains("FROM \"edge\" WHERE"),
+            ReadFault::Scope => false,
+        };
+        if fails {
+            return Err(InfluxError::Status {
+                status: 503,
+                message: "scoped read fixture unavailable".into(),
+            });
+        }
+        if self.0 == ReadFault::Scope && sql.starts_with("SELECT DISTINCT") {
+            return Ok(vec![
+                serde_json::json!({"host": "a".repeat(46)})
+                    .as_object()
+                    .expect("directory fixture must be an object")
+                    .clone(),
+            ]);
+        }
+        NanosecondStore.query(sql)
+    }
+
+    fn write(&self, line_protocol: &str) -> Result<(), InfluxError> {
+        NanosecondStore.write(line_protocol)
+    }
+
+    fn delete_table(&self, table: &str) -> Result<(), InfluxError> {
+        NanosecondStore.delete_table(table)
+    }
+}
+
+struct Decoder(QuasarCodec);
+
+impl DatastoreTokenResolver for Decoder {
+    fn read_token(&self, token: &str) -> warpscript::Result<ReadToken> {
+        self.0
+            .decode_read(token)
+            .map_err(|source| AuthorizationError::InvalidToken(source.into()).into())
+    }
+
+    fn write_token(&self, token: &str) -> warpscript::Result<WriteToken> {
+        self.0
+            .decode_write(token)
+            .map_err(|source| AuthorizationError::InvalidToken(source.into()).into())
+    }
+}
+
+fn read_access(operation: ReadOperation, host: &str) -> ReadPrincipal {
+    // Public deterministic codec fixtures, not deployment secrets.
+    let decoder =
+        Decoder(QuasarCodec::new(&[0; 16], &[1; 16]).expect("fixture keys must be valid"));
+    let token = decoder
+        .0
+        .encode_read(&ReadToken {
+            issuance_timestamp: 1,
+            expiry_timestamp: i64::MAX,
+            lookup: None,
+            groovy: None,
+            max_fetch_size: None,
+            app_name: None,
+            apps: vec![],
+            owners: vec![],
+            producers: vec![],
+            billed_id: vec![3; 16],
+            hooks: None,
+            attributes: None,
+            labels: Some([("host".into(), host.into())].into()),
+            dataviz: None,
+        })
+        .expect("read fixture must encode");
+    ReadPrincipal::authorize(&decoder, &token, operation)
+        .expect("the real codec must authorize the scoped read fixture")
+}
+
+#[test]
+fn scoped_find_preserves_schema_and_directory_transport_failures() {
+    let access = read_access(ReadOperation::Find, "=fixture");
+    for fault in [ReadFault::Schema, ReadFault::Directory] {
+        let datastore = InfluxDatastore::new(Box::new(FaultyStore(fault)));
+        let error = access
+            .find(&datastore, &mut request(0, 0, 0, 0).selectors)
+            .expect_err("an authorized FIND must not hide backend discovery failures");
+        assert!(
+            matches!(
+                &error,
+                warpscript::Error::Datastore(DatastoreError::Backend { operation: "find", message })
+                    if message == "InfluxDB 3 answered HTTP 503: scoped read fixture unavailable"
+            ),
+            "scoped FIND must retain the typed backend boundary and cause for {fault:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn scoped_fetch_preserves_schema_directory_and_datapoint_transport_failures() {
+    let access = read_access(ReadOperation::Fetch, "=fixture");
+    for fault in [ReadFault::Schema, ReadFault::Directory, ReadFault::Points] {
+        let datastore = InfluxDatastore::new(Box::new(FaultyStore(fault)));
+        let error = access
+            .fetch(&datastore, &mut request(0, 0, 0, 0))
+            .expect_err("an authorized FETCH must not turn backend failures into empty results");
+        assert!(
+            matches!(
+                &error,
+                warpscript::Error::Datastore(DatastoreError::Backend { operation: "fetch", message })
+                    if message == "InfluxDB 3 answered HTTP 503: scoped read fixture unavailable"
+            ),
+            "scoped FETCH must retain the typed backend boundary and cause for {fault:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn scoped_reads_fail_closed_with_typed_token_selector_evaluation_errors() {
+    let datastore = InfluxDatastore::new(Box::new(FaultyStore(ReadFault::Scope)));
+    for operation in [ReadOperation::Find, ReadOperation::Fetch] {
+        let access = read_access(operation, r"~(a|a)*\1b");
+        let error = if operation == ReadOperation::Find {
+            access
+                .find(&datastore, &mut request(0, 0, 0, 0).selectors)
+                .expect_err("a token selector evaluation failure must abort scoped FIND")
+        } else {
+            access
+                .fetch(&datastore, &mut request(0, 0, 0, 0))
+                .expect_err("a token selector evaluation failure must abort scoped FETCH")
+        };
+        assert!(
+            matches!(
+                &error,
+                warpscript::Error::DatastoreAuthorization(AuthorizationError::InvalidSelector(source))
+                    if matches!(
+                        source.as_ref(),
+                        warpscript::Error::Text(TextError::Regex(cause))
+                            if cause.to_string().contains("backtracking")
+                    )
+            ),
+            "scope evaluation must retain its typed authorization and regex causes for {operation:?}: {error:?}"
+        );
+    }
 }
