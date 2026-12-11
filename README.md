@@ -32,7 +32,7 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 | Value | `value_type` (`l`, `d`, `b`, `s`) and its column: `value_l`, `value_d`, `value_b` or `value_s` |
 | Location | `hhcode`. `0x0145014501450145` when absent |
 | Elevation (mm) | `elevation`. `i64::MIN` when absent |
-| Attributes | Rows of table `_influxftl_series`. The latest row of a series is current |
+| Attributes | Rows of `_influxftl_series`; latest snapshot wins. Writes look up one latest row per exact series identity, not class history |
 | Datastore token | With Quasar configured: read/write principals and label-only access constraints, with unsupported policies refused (below). Without it: script tokens are deliberately ignored; HTTP `/api/v0/find`, `/api/v0/fetch` and `/api/v0/update` refuse access. InfluxDB 3 itself authenticates with `INFLUXDB3_AUTH_TOKEN` |
 
 **Limits on InfluxDB 3:**

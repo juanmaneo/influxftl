@@ -1128,16 +1128,24 @@ fn a_failing_write_fails_the_update() {
 /// The attributes of `cpu{dc=eu,host=a}`: `keep` and `unit`, written at `ts`.
 fn attributes_fake(ts: i64, deleted: bool) -> Fake {
     let fake = Fake::standard(true);
+    let snapshot = json!([{
+        "class": "cpu",
+        "labels": "{\"dc\":\"eu\",\"host\":\"a\"}",
+        "attributes": "{\"keep\":\"k\",\"unit\":\"%\"}",
+        "deleted": deleted,
+        "ts": ts,
+    }]);
     fake.answer(
-        ATTRIBUTES_QUERY,
-        &json!([{
-            "class": "cpu",
-            "labels": "{\"dc\":\"eu\",\"host\":\"a\"}",
-            "attributes": "{\"keep\":\"k\",\"unit\":\"%\"}",
-            "deleted": deleted,
-            "ts": ts,
-        }]),
+        &format!(
+            "{ATTRIBUTES_QUERY} WHERE \"class\" = 'cpu' AND \"labels\" = '{{\"dc\":\"eu\",\"host\":\"a\"}}'"
+        ),
+        &snapshot,
     );
+    fake.answer(
+        &format!("{ATTRIBUTES_QUERY} WHERE \"class\" = "),
+        &json!([]),
+    );
+    fake.answer(ATTRIBUTES_QUERY, &snapshot);
     fake
 }
 
@@ -1171,7 +1179,9 @@ fn attributes_are_merged_with_those_of_the_series() {
     let queries = fake.queries();
     assert_eq!(
         queries[1],
-        format!("{ATTRIBUTES_QUERY} WHERE \"class\" IN ('cpu') ORDER BY time")
+        format!(
+            "{ATTRIBUTES_QUERY} WHERE \"class\" = 'cpu' AND \"labels\" = '{{\"dc\":\"eu\",\"host\":\"a\"}}' ORDER BY time DESC LIMIT 1"
+        )
     );
 }
 

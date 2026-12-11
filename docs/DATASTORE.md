@@ -476,8 +476,11 @@ The attributes of the series are rows of the table `_influxftl_series`: tags `cl
 (a JSON object, sorted by name), fields `attributes` (a JSON object) and `deleted`. The latest row
 of a series is its current attributes; each row of a series is written after the one it replaces.
 `META` can therefore create a series that only has attributes (`FIND` shows it, `FETCH` finds no
-datapoint, `keepempty` gives it). `METADIFF` reads the current attributes and writes the changed
-ones.
+datapoint, `keepempty` gives it). Metadata writes read at most one latest row per exact class and
+canonical label map, once per identity per batch, using `ORDER BY time DESC LIMIT 1`. They do not
+load another series' history. Repeated identities in a batch update the same state in input order;
+`METADIFF` merges against that state. Concurrent requests still have no atomic compare-and-swap,
+and the latest stored snapshot itself can be large; this is not a general backend memory bound.
 
 Refused, with the reason in the error: a label named `time`, `value_type`, `value_l`, `value_d`,
 `value_b`, `value_s`, `hhcode` or `elevation` (they are columns); a label with an empty value, a

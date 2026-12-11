@@ -6,7 +6,7 @@
 //! not in SQL, so that they mean what they mean everywhere else (a label selector also
 //! selects on an attribute, regular expressions are Java's).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use indexmap::IndexMap;
 use serde_json::Value as Json;
@@ -149,6 +149,22 @@ fn integer(row: &Row, name: &str) -> Result<i64, InfluxError> {
     optional_integer(row, name)?.ok_or_else(|| InfluxError::BadColumn {
         column: name.to_owned(),
         expected: "an integer",
+    })
+}
+
+fn attributes_of(row: &Row) -> Result<Attributes, InfluxError> {
+    let values: BTreeMap<String, String> =
+        serde_json::from_str(text(row, META_ATTRIBUTES)?).map_err(InfluxError::from)?;
+    let deleted = column(row, META_DELETED, "a boolean", Json::as_bool)?.unwrap_or(false);
+    Ok(Attributes {
+        // Whatever a series that was deleted had is gone with it.
+        values: if deleted {
+            IndexMap::new()
+        } else {
+            values.into_iter().collect()
+        },
+        deleted,
+        time: integer(row, "ts")?,
     })
 }
 
@@ -305,24 +321,39 @@ impl InfluxDatastore {
                 text(row, META_CLASS)?.to_owned(),
                 text(row, META_LABELS)?.to_owned(),
             );
-            let values: BTreeMap<String, String> =
-                serde_json::from_str(text(row, META_ATTRIBUTES)?).map_err(InfluxError::from)?;
-            let deleted = column(row, META_DELETED, "a boolean", Json::as_bool)?.unwrap_or(false);
-            states.insert(
-                key,
-                Attributes {
-                    // Whatever a series that was deleted had is gone with it.
-                    values: if deleted {
-                        IndexMap::new()
-                    } else {
-                        values.into_iter().collect()
-                    },
-                    deleted,
-                    time: integer(row, "ts")?,
-                },
-            );
+            states.insert(key, attributes_of(row)?);
         }
         Ok(states)
+    }
+
+    /// A write needs only the latest snapshot of its exact identity, never class-wide history.
+    fn latest_attributes(&self, class: &str, labels: &str) -> Result<Attributes, StoreError> {
+        let rows = self.transport.query(&format!(
+            "SELECT {}, {}, {}, {}, CAST(time AS BIGINT) AS ts FROM {} \
+             WHERE {} = {} AND {} = {} ORDER BY time DESC LIMIT 1",
+            identifier(META_CLASS),
+            identifier(META_LABELS),
+            identifier(META_ATTRIBUTES),
+            identifier(META_DELETED),
+            identifier(META_TABLE),
+            identifier(META_CLASS),
+            literal(class),
+            identifier(META_LABELS),
+            literal(labels),
+        ))?;
+        let Some(row) = rows.first() else {
+            return Ok(Attributes::default());
+        };
+        for (name, expected) in [(META_CLASS, class), (META_LABELS, labels)] {
+            if text(row, name)? != expected {
+                return Err(InfluxError::BadColumn {
+                    column: name.to_owned(),
+                    expected: "the requested series identity",
+                }
+                .into());
+            }
+        }
+        Ok(attributes_of(row)?)
     }
 
     /// The series any selector selects, sorted by class then labels, with their attributes.
@@ -588,17 +619,21 @@ impl InfluxDatastore {
                 Ok((class, meta))
             })
             .collect::<Result<_, StoreError>>()?;
-        let classes: BTreeSet<&str> = named_series.iter().map(|(class, _)| *class).collect();
         let schema = self.schema()?;
-        let mut states = self.attributes(&schema, Some(&classes))?;
+        let mut states = BTreeMap::new();
         let now = self.now()?;
         let mut lines = Vec::new();
         let mut next = now;
         for (class, meta) in named_series {
             let labels = labels_json(&sorted_labels(&meta.labels));
-            let state = states
-                .entry((class.to_owned(), labels.clone()))
-                .or_default();
+            let state = match states.entry((class.to_owned(), labels.clone())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(if schema.has_attributes {
+                    self.latest_attributes(class, &labels)?
+                } else {
+                    Attributes::default()
+                }),
+            };
             if !delta {
                 state.values.clear();
             }

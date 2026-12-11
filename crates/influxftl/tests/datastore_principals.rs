@@ -1306,7 +1306,7 @@ fn influx_reads_and_writes_enforce_scope_and_coarse_deletion_fails_closed() -> T
     let datapoint_queries: Vec<&String> = calls
         .queries
         .iter()
-        .filter(|query| query.contains("ORDER BY time DESC"))
+        .filter(|query| query.contains("FROM \"cpu\"") && query.contains("ORDER BY time DESC"))
         .collect();
     assert_eq!(
         datapoint_queries.len(),
