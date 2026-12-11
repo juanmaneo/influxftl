@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 use warpscript::Value;
 use warpscript::datastore::{Datastore, DeleteRequest, FetchRequest, Selector, length, thin_range};
+use warpscript::datastore_auth::LabelScope;
 use warpscript::error::datastore::DatastoreError;
 use warpscript::functions::runtime::current_time;
 use warpscript::gts::{GeoTimeSerie, Metadata, NO_ELEVATION, NO_LOCATION};
@@ -329,6 +330,7 @@ impl InfluxDatastore {
         &self,
         schema: &Schema,
         selectors: &[Selector],
+        scope: Option<&LabelScope>,
     ) -> Result<Vec<Metadata>, StoreError> {
         let matchers: Vec<MetadataSelectorMatcher> = selectors
             .iter()
@@ -383,6 +385,11 @@ impl InfluxDatastore {
         for (key, mut metadata) in universe {
             if let Some(state) = attributes.get(&(key.0.clone(), labels_json(&key.1))) {
                 metadata.attributes.clone_from(&state.values);
+            }
+            if let Some(constraints) = scope
+                && !constraints.matches(&metadata)?
+            {
+                continue;
             }
             let mut selected = false;
             for matcher in &matchers {
@@ -519,9 +526,13 @@ impl InfluxDatastore {
         Ok(())
     }
 
-    fn fetch_series(&self, request: &FetchRequest) -> Result<Vec<GeoTimeSerie>, StoreError> {
+    fn fetch_series(
+        &self,
+        request: &FetchRequest,
+        scope: Option<&LabelScope>,
+    ) -> Result<Vec<GeoTimeSerie>, StoreError> {
         let schema = self.schema()?;
-        let series = self.find_series(&schema, &request.selectors)?;
+        let series = self.find_series(&schema, &request.selectors, scope)?;
         let mut fetched = Vec::new();
         for metadata in series
             .into_iter()
@@ -604,7 +615,7 @@ impl InfluxDatastore {
             .into());
         }
         let schema = self.schema()?;
-        let selected = self.find_series(&schema, &request.selectors)?;
+        let selected = self.find_series(&schema, &request.selectors, None)?;
         let selected_keys: BTreeSet<SeriesKey> =
             selected.iter().filter_map(series_key_of).collect();
         let classes: BTreeSet<&str> = selected
@@ -664,14 +675,35 @@ fn nanoseconds_saturating(tick: i64) -> i64 {
 }
 
 impl Datastore for InfluxDatastore {
+    fn find_scoped(
+        &self,
+        selectors: &[Selector],
+        scope: &LabelScope,
+    ) -> warpscript::Result<Vec<Metadata>> {
+        self.schema()
+            .and_then(|schema| self.find_series(&schema, selectors, Some(scope)))
+            .map_err(|err| script_error("find", err))
+    }
+
+    fn fetch_scoped(
+        &self,
+        request: &FetchRequest,
+        scope: &LabelScope,
+    ) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        self.fetch_series(request, Some(scope))
+            .map_err(|err| script_error("fetch", err))
+    }
+
+    // Scoped deletion deliberately uses the trait's fail-closed default: table drops cannot
+    // enforce a label scope at mutation time when another tenant writes concurrently.
     fn find(&self, selectors: &[Selector]) -> warpscript::Result<Vec<Metadata>> {
         self.schema()
-            .and_then(|schema| self.find_series(&schema, selectors))
+            .and_then(|schema| self.find_series(&schema, selectors, None))
             .map_err(|err| script_error("find", err))
     }
 
     fn fetch(&self, request: &FetchRequest) -> warpscript::Result<Vec<GeoTimeSerie>> {
-        self.fetch_series(request)
+        self.fetch_series(request, None)
             .map_err(|err| script_error("fetch", err))
     }
 

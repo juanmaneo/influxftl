@@ -544,6 +544,7 @@ fn exec(
             (response, script_headers)
         }
         Err(ScriptError {
+            cause: _,
             line,
             message,
             ops,

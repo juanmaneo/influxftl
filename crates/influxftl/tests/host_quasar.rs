@@ -24,6 +24,11 @@ const AES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const SIP: [u8; 16] = [16; 16];
 const APP: [u8; 16] = [32; 16];
 const TRL_NAME: &str = "host.full.1-0123456789abcdef0123456789abcdef.trl";
+const UNSUPPORTED_TOKEN_ATTRIBUTE_PROPERTIES: [&str; 3] = [
+    "warp.token.banned.attributes",
+    "warp.token.read.attributes.default",
+    "warp.token.write.attributes.default",
+];
 
 fn properties() -> Properties {
     [
@@ -410,6 +415,79 @@ fn base64_and_all_reference_aes_lengths_are_supported() -> TestResult {
 }
 
 #[test]
+fn unsupported_token_attribute_settings_fail_closed() -> TestResult {
+    for property in UNSUPPORTED_TOKEN_ATTRIBUTE_PROPERTIES {
+        for value in ["", ".cap:private-policy-marker"] {
+            for legacy in [None, Some(r#"{"literal":{}}"#)] {
+                for mut settings in [Properties::new(), properties()] {
+                    settings.insert(property.into(), value.into());
+                    let json = serde_json::to_string(&settings)?;
+                    let error: HostConfigError = HostConfig::from_lookup(&|name| match name {
+                        CONFIG_VARIABLE => Some(OsString::from(&json)),
+                        CAPADD_TOKENS_VARIABLE => legacy.map(OsString::from),
+                        _ => None,
+                    })
+                    .expect_err("selected token attribute policies must fail with or without Quasar keys or legacy entries, even when empty");
+                    assert!(
+                        matches!(
+                            &error,
+                            HostConfigError::UnsupportedTokenAttributeSetting {
+                                property: rejected_property,
+                            } if *rejected_property == property
+                        ),
+                        "unsupported token attribute policies must return their property-specific typed error"
+                    );
+                    let report = format!("{error:?}: {error}");
+                    assert!(
+                        report.contains(property),
+                        "the unsupported token attribute property must be identified"
+                    );
+                    assert!(
+                        !report.contains("private-policy-marker"),
+                        "token attribute policy values must not appear in errors"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_token_attribute_settings_stop_the_binary_before_execution() -> TestResult {
+    for property in UNSUPPORTED_TOKEN_ATTRIBUTE_PROPERTIES {
+        let settings = Properties::from([(property.into(), ".cap:private-policy-marker".into())]);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_influxftl"))
+            .env_remove(CAPABILITIES_VARIABLE)
+            .env(CAPADD_TOKENS_VARIABLE, r#"{"literal":{}}"#)
+            .env_remove("INFLUXFTL_METASETS_KEY")
+            .env_remove("INFLUXFTL_HTTP_BEARER_TOKEN")
+            .env_remove("INFLUXFTL_DATASTORE")
+            .env(CONFIG_VARIABLE, serde_json::to_string(&settings)?)
+            .args(["eval", "1"])
+            .output()?;
+        assert!(
+            !output.status.success(),
+            "unsupported token attribute policies must fail process startup without Quasar keys"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "the script must not execute after token attribute policy rejection"
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains(property),
+            "startup must identify the unsupported token attribute property"
+        );
+        assert!(
+            !stderr.contains("private-policy-marker"),
+            "startup must not disclose token attribute policy values"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_trl_scheduling_fails_instead_of_being_ignored() -> TestResult {
     for (property, value) in [
         ("warp.trl.scan.period", "60000"),
@@ -601,16 +679,16 @@ fn malformed_selected_keys_stop_the_binary_before_execution() -> TestResult {
 }
 
 #[test]
-fn datastore_tokens_remain_unenforced_even_with_quasar_configured() -> TestResult {
+fn datastore_tokens_are_rejected_with_quasar_configured() -> TestResult {
     let configured = host(&properties(), None)?;
     let result = execute_with_config(
         "NEWGTS 'cpu' RENAME 1 NaN NaN NaN 5 ADDVALUE 'not-a-valid-token' UPDATE [ 'also-invalid' 'cpu' {} 9 9 ] FETCH SIZE",
         Some(Arc::new(MemoryDatastore::new())),
         &configured,
-    )?;
-    assert_eq!(
-        result.json, "[1]",
-        "this step must not claim datastore token enforcement"
+    );
+    assert!(
+        result.is_err(),
+        "configured Quasar must enforce datastore tokens, independently of CAPADD"
     );
     Ok(())
 }

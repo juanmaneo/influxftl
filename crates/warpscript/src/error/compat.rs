@@ -119,6 +119,7 @@ pub fn exception_class(err: &Error) -> &'static str {
         | Error::Platform(_)
         | Error::Call(_)
         | Error::Datastore(_)
+        | Error::DatastoreAuthorization(_)
         | Error::TimeRange(_)
         | Error::Geo(_)
         | Error::Format(_)

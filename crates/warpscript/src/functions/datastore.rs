@@ -6,9 +6,9 @@
 //! work on the [`Datastore`] connected to the stack; a script that has none fails with
 //! [`DatastoreError::NotConnected`].
 //!
-//! The runtime has no Warp 10 token (InfluxDB authenticates the requests): the `token`
-//! parameter has to be there, as it is in a script written for Warp 10, and is not read. The
-//! parameters that depend on Warp 10's storage (`gts`, `extra`, `typeattr`, `selpairs`,
+//! Without a datastore token resolver, tokens deliberately retain their legacy ignored behavior.
+//! With one, tokens authenticate read/write principals and unsupported policies fail closed.
+//! The parameters that depend on Warp 10's storage (`gts`, `extra`, `typeattr`, `selpairs`,
 //! `active.after`, `quiet.after`, `sample`, `wtimestamp`, `ttl`, `showuuid`) fail with
 //! [`DatastoreError::Unsupported`]. `encoders: true` returns `GTSENCODER` values; see
 //! `docs/DATASTORE.md` for the details.
@@ -31,6 +31,10 @@ use super::strings::base64_decode;
 use crate::datastore::{
     Datastore, DeleteRequest, FetchRequest, RangeNames, Selector, compute_time_range,
     get_timestamp, length,
+};
+use crate::datastore_auth::{
+    AuthorizationError, ReadPrincipal, WritePrincipal, hide_identity, read_principal,
+    write_principal,
 };
 use crate::encoder::GtsEncoder;
 use crate::encoding::{hex_decode, opb64_decode, opb64_encode};
@@ -89,6 +93,43 @@ fn datastore(stack: &Stack, name: &str) -> Result<Arc<dyn Datastore>> {
         }
         .into()
     })
+}
+
+fn read_access(stack: &Stack, token: Option<&Value>) -> Result<Option<ReadPrincipal>> {
+    let Some(resolver) = stack.datastore_token_resolver() else {
+        return Ok(None);
+    };
+    let Some(Value::String(text)) = token else {
+        return Err(fail("FETCH", "Token must be a string."));
+    };
+    read_principal(resolver.as_ref(), text, "FETCH").map(Some)
+}
+
+fn find_metadata(
+    stack: &Stack,
+    name: &str,
+    token: &Value,
+    selectors: &mut [Selector],
+) -> Result<Vec<Metadata>> {
+    let principal = if let Some(resolver) = stack.datastore_token_resolver() {
+        let Value::String(text) = token else {
+            return Err(fail(name, "Token must be a string."));
+        };
+        Some(read_principal(resolver.as_ref(), text, "FIND")?)
+    } else {
+        None
+    };
+    match principal {
+        Some(access) => {
+            access.scope.constrain_read_selectors(selectors);
+            let mut found = datastore(stack, name)?.find_scoped(selectors, &access.scope)?;
+            for metadata in &mut found {
+                hide_identity(metadata, access.expose);
+            }
+            Ok(found)
+        }
+        None => datastore(stack, name)?.find(selectors),
+    }
 }
 
 /// The failure of a parameter this runtime does not support.
@@ -438,6 +479,9 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
         Value::List(list) => fetch_list(name, &list.borrow())?,
         _ => return Err(fail(name, "expects a map or a list as parameter.")),
     };
+    if has(&map, "metaset") && stack.datastore_token_resolver().is_some() {
+        return Err(AuthorizationError::UnsupportedPolicy("metaset".into()).into());
+    }
     let metaset = get(&map, "metaset")
         .map(|value| read_metaset(stack, name, value))
         .transpose()?;
@@ -454,7 +498,20 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
         request.series_skip = 0;
         request.series_count = i64::MAX;
     }
-    let mut series = datastore(stack, name)?.fetch(&request)?;
+    let principal = read_access(stack, get(&map, "token"))?;
+    let mut series = match principal {
+        Some(access) => {
+            access
+                .scope
+                .constrain_read_selectors(&mut request.selectors);
+            let mut fetched = datastore(stack, name)?.fetch_scoped(&request, &access.scope)?;
+            for gts in &mut fetched {
+                hide_identity(&mut gts.metadata, access.expose);
+            }
+            fetched
+        }
+        None => datastore(stack, name)?.fetch(&request)?,
+    };
     let fetched_points = series.iter().fold(0_u64, |count, gts| {
         count.saturating_add(u64::try_from(gts.size()).unwrap_or(u64::MAX))
     });
@@ -495,6 +552,7 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
 
 /// The arguments of `FIND` and `FINDSTATS`: the selector, and the series to skip and to keep.
 struct FindParams {
+    token: Value,
     selectors: Vec<Selector>,
     skip: i64,
     count: i64,
@@ -547,6 +605,7 @@ fn find_arguments(stack: &mut Stack, name: &str, sizes: &str, flag: bool) -> Res
         return Err(fail(name, "Token must be a string."));
     }
     Ok(FindParams {
+        token,
         selectors: vec![selector_of(name, &class, &labels)?],
         skip: 0,
         count: i64::MAX,
@@ -576,6 +635,7 @@ fn find_map_parameters(name: &str, map: &Params, multiple_selectors: bool) -> Re
         return Err(unsupported(name, "selectors"));
     }
     Ok(FindParams {
+        token: get(map, "token").cloned().unwrap_or(Value::Null),
         selectors,
         skip,
         count,
@@ -595,8 +655,8 @@ fn find_page(metadata: Vec<Metadata>, params: &FindParams) -> Vec<Metadata> {
 /// `FINDSETS`) the sets of their classes, of the values of their labels and of their
 /// attributes.
 fn find(stack: &mut Stack, name: &str, elements: bool) -> Result<()> {
-    let params = find_arguments(stack, name, "3 or 4", true)?;
-    let all_metadata = datastore(stack, name)?.find(&params.selectors)?;
+    let mut params = find_arguments(stack, name, "3 or 4", true)?;
+    let all_metadata = find_metadata(stack, name, &params.token, &mut params.selectors)?;
     let metadata = find_page(all_metadata, &params);
     if !elements {
         stack.push(Value::list(
@@ -741,9 +801,13 @@ fn read_metaset(stack: &Stack, name: &str, value: &Value) -> Result<MetaSet> {
 /// MetaSet the way Warp 10 seals it: the Thrift structure, gzipped, wrapped with the AES key and
 /// written in OrderPreservingBase64. Its parameters are a list of 7: the token, the class and the
 /// labels selectors, the `notbefore`, `notafter` and `maxduration` bounds (or `NaN`) and, on top,
-/// the TTL in time units. The token is recorded, not verified: this runtime reads no token.
+/// the TTL in time units. In legacy unconfigured execution the token is recorded, not verified;
+/// configured datastore authorization refuses MetaSets until their full constraints are supported.
 fn metaset(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "METASET";
+    if stack.datastore_token_resolver().is_some() {
+        return Err(AuthorizationError::UnsupportedPolicy("metaset".into()).into());
+    }
     let kek = metasets_key(stack, NAME)?;
     let parameters = match stack.pop()? {
         Value::List(list) => list.borrow().clone(),
@@ -810,8 +874,8 @@ fn metaset(stack: &mut Stack) -> Result<()> {
 /// names and label values (exact, where Warp 10 estimates), as a map.
 fn findstats(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "FINDSTATS";
-    let params = find_arguments(stack, NAME, "3", false)?;
-    let all_metadata = datastore(stack, NAME)?.find(&params.selectors)?;
+    let mut params = find_arguments(stack, NAME, "3", false)?;
+    let all_metadata = find_metadata(stack, NAME, &params.token, &mut params.selectors)?;
     let metadata = find_page(all_metadata, &params);
     let mut classes = BTreeSet::new();
     let mut names = BTreeSet::new();
@@ -892,9 +956,10 @@ fn encoder_series(encoder: &GtsEncoder) -> Result<Vec<GeoTimeSerie>> {
 fn update(stack: &mut Stack) -> Result<()> {
     const NAME: &str = "UPDATE";
     const ELEMENTS: &str = "can only operate on Geo Time Series, encoders or a list thereof.";
-    let Value::String(_) = stack.pop()? else {
+    let Value::String(token) = stack.pop()? else {
         return Err(fail(NAME, "expects a token on top of the stack."));
     };
+    let principal = write_principal(stack, &token, "UPDATE")?;
     let elements = match stack.pop()? {
         Value::List(list) => list.borrow().clone(),
         element @ (Value::Gts(_) | Value::Encoder(_)) => vec![element],
@@ -940,6 +1005,11 @@ fn update(stack: &mut Stack) -> Result<()> {
     if series.is_empty() {
         return Ok(());
     }
+    if let Some(access) = principal {
+        for gts in &mut series {
+            access.stamp(&mut gts.metadata);
+        }
+    }
     datastore(stack, NAME)?.update(&series)
 }
 
@@ -947,15 +1017,16 @@ fn update(stack: &mut Stack) -> Result<()> {
 /// them, which have a name: they replace the attributes of the series, or (`METADIFF`) are
 /// changes to them.
 fn meta(stack: &mut Stack, name: &str, delta: bool) -> Result<()> {
-    let Value::String(_) = stack.pop()? else {
+    let Value::String(token) = stack.pop()? else {
         return Err(fail(name, "expects a token."));
     };
+    let principal = write_principal(stack, &token, "META")?;
     let metadata = |element: &Value| match element {
         Value::Gts(gts) => Some(gts.borrow().metadata.clone()),
         Value::Encoder(encoder) => Some(encoder.borrow().metadata.clone()),
         _ => None,
     };
-    let metas = match stack.pop()? {
+    let mut metas = match stack.pop()? {
         Value::List(list) => list
             .borrow()
             .iter()
@@ -986,6 +1057,11 @@ fn meta(stack: &mut Stack, name: &str, delta: bool) -> Result<()> {
             name,
             "can only set attributes of Geo Time Series or GTS Encoders which have a non empty name.",
         ));
+    }
+    if let Some(access) = principal {
+        for metadata_entry in &mut metas {
+            access.stamp(metadata_entry);
+        }
     }
     datastore(stack, name)?.update_metadata(&metas, delta)
 }
@@ -1032,13 +1108,26 @@ fn delete(stack: &mut Stack) -> Result<()> {
             "expects a Geo Time Series selector below the time parameters.",
         ));
     };
-    let Value::String(_) = stack.pop()? else {
+    let Value::String(token) = stack.pop()? else {
         return Err(fail(NAME, "expects a token below the selector."));
     };
-    let selectors = vec![selector_of_text(&selector)?];
+    let principal = write_principal(stack, &token, "DELETE")?;
+    let scope = principal.as_ref().map(WritePrincipal::delete_scope);
+    let mut selectors = vec![selector_of_text(&selector)?];
+    if let Some(constraints) = &scope {
+        constraints.constrain_selectors(&mut selectors);
+    }
     let datastore = datastore(stack, NAME)?;
+    let mut found = match &scope {
+        Some(constraints) => datastore.find_scoped(&selectors, constraints)?,
+        None => datastore.find(&selectors)?,
+    };
     let Some(expected) = expected else {
-        let found = datastore.find(&selectors)?;
+        if let Some(access) = &principal {
+            for metadata in &mut found {
+                hide_identity(metadata, access.expose);
+            }
+        }
         stack.push(Value::list(
             found
                 .into_iter()
@@ -1051,7 +1140,11 @@ fn delete(stack: &mut Stack) -> Result<()> {
         ));
         return Ok(());
     };
-    let selected = datastore.find(&selectors)?.len() as i64;
+    let selected = i64::try_from(found.len()).map_err(|_| {
+        Error::from(AuthorizationError::UnsupportedPolicy(
+            "deletion count overflow".into(),
+        ))
+    })?;
     if expected < selected {
         return Err(fail(
             NAME,
@@ -1065,7 +1158,16 @@ fn delete(stack: &mut Stack) -> Result<()> {
     let deleted = if selected == 0 {
         0
     } else {
-        datastore.delete(&DeleteRequest { selectors, range })?.len() as i64
+        let request = DeleteRequest { selectors, range };
+        let removed = match &scope {
+            Some(constraints) => datastore.delete_scoped(&request, constraints)?,
+            None => datastore.delete(&request)?,
+        };
+        i64::try_from(removed.len()).map_err(|_| {
+            Error::from(AuthorizationError::UnsupportedPolicy(
+                "deletion count overflow".into(),
+            ))
+        })?
     };
     stack.push(Value::Long(deleted));
     Ok(())

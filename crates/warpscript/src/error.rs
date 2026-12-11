@@ -309,6 +309,9 @@ pub enum Error {
     /// A failure of the datastore.
     #[error(transparent)]
     Datastore(#[from] DatastoreError),
+    /// A rejected datastore principal or unsupported authorization policy.
+    #[error("{0}")]
+    DatastoreAuthorization(#[from] crate::datastore_auth::AuthorizationError),
     /// A time range that cannot be computed.
     #[error(transparent)]
     TimeRange(#[from] TimeRangeError),
@@ -444,6 +447,7 @@ impl Error {
             | Error::Platform(_)
             | Error::Call(_)
             | Error::Datastore(_)
+            | Error::DatastoreAuthorization(_)
             | Error::TimeRange(_)
             | Error::Io(_)
             | Error::Format(_)

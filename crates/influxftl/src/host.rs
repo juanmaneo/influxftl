@@ -35,6 +35,11 @@ const HASH_APP_PROPERTY: &str = "warp.hash.app";
 const TRL_DIRECTORY_PROPERTY: &str = "warp.trl.dir";
 const TRL_SCAN_PERIOD_PROPERTY: &str = "warp.trl.scan.period";
 const TRL_STARTUP_DELAY_PROPERTY: &str = "warp.trl.startup.delay";
+const UNSUPPORTED_TOKEN_ATTRIBUTE_PROPERTIES: [&str; 3] = [
+    "warp.token.banned.attributes",
+    "warp.token.read.attributes.default",
+    "warp.token.write.attributes.default",
+];
 
 /// A host stack configuration setting could not be read or validated.
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +84,12 @@ pub enum HostConfigError {
     /// The secure-script AES key is malformed or has an unsupported length.
     #[error("warp.aes.scripts or legacy warp.aes.securescripts is invalid: {0}")]
     InvalidSecureScriptKey(#[source] SecureScriptKeyError),
+    /// A selected token attribute policy cannot be enforced by this host.
+    #[error("{property} is unsupported: token attribute policy configuration is not implemented")]
+    UnsupportedTokenAttributeSetting {
+        /// The unsupported token attribute policy property, without its value.
+        property: &'static str,
+    },
     /// Selecting Quasar requires all three keys; mandatory TRL loading also needs a directory.
     #[error("Quasar configuration requires {property}")]
     MissingQuasarProperty {
@@ -130,7 +141,8 @@ pub enum HostConfigError {
 /// Capabilities and configuration values are copied to every new script stack. `CAPADD` and
 /// request capability tokens first consult the explicit legacy map, then validate Quasar read
 /// or write tokens when configured. An explicit map entry bypasses Quasar validation, including
-/// expiry and revocation. Datastore tokens are not checked. The optional HTTP bearer credential
+/// expiry and revocation for capabilities only. Quasar-configured stacks separately enforce
+/// datastore principals; legacy entries never authorize data access. The optional HTTP bearer credential
 /// authenticates the endpoint only. Configured codecs and the startup TRL snapshot are shared
 /// by stacks; constructing a new configuration is required to reload keys or revocations.
 #[derive(Clone, Default)]
@@ -178,13 +190,17 @@ impl HostConfig {
     /// `warp.trl.dir` is loaded synchronously once, without a fail-open grace period. Explicit
     /// `warp.trl.scan.period` is unsupported; `warp.trl.startup.delay` accepts only `0`, which
     /// requires a TRL directory. No TRL properties means integrity and expiry checks only.
+    /// `warp.token.banned.attributes`, `warp.token.read.attributes.default` and
+    /// `warp.token.write.attributes.default` are unsupported and rejected whenever present,
+    /// even with empty values or without Quasar keys.
     ///
     /// # Errors
     ///
     /// A non-UTF-8 variable, malformed JSON, malformed secure-script AES key, invalid HTTP bearer
     /// credential, or a token entry with an empty token or an attribute that is not a `.cap:` name
     /// with a non-empty capability name. Also rejects missing or invalid selected Quasar keys,
-    /// unsupported TRL settings and any failure to load a configured TRL snapshot.
+    /// unsupported token attribute policies or TRL settings and any failure to load a configured
+    /// TRL snapshot.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, HostConfigError> {
         let capabilities = string_map(lookup, CAPABILITIES_VARIABLE)?;
         let mut properties = string_map(lookup, CONFIG_VARIABLE)?;
@@ -236,10 +252,36 @@ impl HostConfig {
                 .as_ref()
                 .map(|codec| Rc::new(SharedSecureCodec(Arc::clone(codec))) as Rc<dyn SecureCodec>),
         );
+        stack.set_datastore_token_resolver(self.quasar.as_ref().map(|validator| {
+            Rc::new(SharedDatastoreTokenResolver(Arc::clone(validator)))
+                as Rc<dyn warpscript::datastore_auth::DatastoreTokenResolver>
+        }));
         stack.set_token_resolver(Some(Rc::new(ConfiguredTokenResolver {
             token_attributes: Arc::clone(&self.token_attributes),
             quasar: self.quasar.as_ref().map(Arc::clone),
         })));
+    }
+}
+
+struct SharedDatastoreTokenResolver(Arc<QuasarTokenValidator>);
+
+impl warpscript::datastore_auth::DatastoreTokenResolver for SharedDatastoreTokenResolver {
+    fn read_token(&self, token: &str) -> warpscript::Result<warpscript::quasar::ReadToken> {
+        self.0
+            .codec
+            .decode_read_with_trl(token, &self.0.revocations)
+            .map_err(|source| {
+                warpscript::datastore_auth::AuthorizationError::InvalidToken(source.into()).into()
+            })
+    }
+
+    fn write_token(&self, token: &str) -> warpscript::Result<warpscript::quasar::WriteToken> {
+        self.0
+            .codec
+            .decode_write_with_trl(token, &self.0.revocations)
+            .map_err(|source| {
+                warpscript::datastore_auth::AuthorizationError::InvalidToken(source.into()).into()
+            })
     }
 }
 
@@ -257,6 +299,11 @@ impl QuasarTokenValidator {
     fn from_properties(
         properties: &IndexMap<String, String>,
     ) -> Result<Option<Self>, HostConfigError> {
+        for property in UNSUPPORTED_TOKEN_ATTRIBUTE_PROPERTIES {
+            if properties.contains_key(property) {
+                return Err(HostConfigError::UnsupportedTokenAttributeSetting { property });
+            }
+        }
         let selected = [
             HASH_TOKEN_PROPERTY,
             AES_TOKEN_PROPERTY,

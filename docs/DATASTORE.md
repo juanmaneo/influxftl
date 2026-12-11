@@ -1,7 +1,8 @@
 # The datastore functions
 
 Warp 10 reads and writes through its own storage (Directory and Store clients, a token for each
-request). `influxftl` has none of that: InfluxDB 3 is the store and authenticates the requests.
+request). `influxftl` replaces storage with InfluxDB 3 and its service credential; configured
+host execution additionally enforces the bounded Quasar principal slice described under Tokens.
 The datastore functions are therefore adapted rather than ported to the letter. This page says
 what a script can rely on.
 
@@ -16,6 +17,15 @@ what a script can rely on.
 | `update`          | `UPDATE`                      | write datapoints (those at the same ticks are replaced)             |
 | `update_metadata` | `META`, `METADIFF`            | replace or change attributes; creates unknown series                |
 | `delete`          | `DELETE`                      | delete a range of ticks, or everything (series included)            |
+
+Configured datastore principals use the additional `find_scoped`, `fetch_scoped` and
+`delete_scoped` methods. Their `LabelScope` must be enforced alongside caller selectors before
+pagination, data reads or mutation; positive constraints match labels only, while absence requires
+both the label and attribute to be absent. Default implementations refuse, never
+fall back to unscoped access. Memory implements all three; InfluxDB implements the two reads
+and refuses destructive scoped deletion because its table drops cannot isolate concurrent tenants.
+Writes receive token-stamped identities from the runtime. These are trusted storage APIs;
+direct Rust calls do not authenticate tokens.
 
 `MemoryDatastore` implements it in memory: it is the reference of the semantics below, and what
 `INFLUXFTL_DATASTORE=memory` connects to the `influxftl` binary (data lasts as long as the
@@ -119,9 +129,18 @@ as deleted. A range of ticks, or a selector that leaves a series of the table, f
 
 ## Tokens
 
-Every function that takes a token still takes one (it must be a `STRING`, a script written for
-Warp 10 keeps working), and ignores it. There is no read/write scoping by token, no
-`.producer` / `.owner` / `.app` labels, no `TOKENGEN` here.
+Without a datastore token resolver, tokens deliberately remain ignored. With Quasar configured
+in `HostConfig`, FIND/FETCH require validated read tokens and UPDATE/META/DELETE require
+validated write tokens. Read owner/producer/application restrictions and token label selectors
+match actual labels, never attribute fallbacks. Absence selectors require both the label and
+attribute to be missing. Writes stamp `.owner`,
+`.producer`, `.app` and literal token labels. Capability grants and legacy CAPADD entries do
+not authorize datastore access. Unsupported policies fail closed.
+
+The exact supported policies, DELETE restrictions, identity visibility, permissive defaults and
+migration caveats are in [README: Configured datastore principals](../README.md#configured-datastore-principals-bounded-slice-not-full-parity).
+This is not full Warp 10 authorization parity. The signatures below describe unconfigured
+behavior unless otherwise specified; configured principal checks apply in addition.
 
 ## `FETCH`
 
@@ -159,7 +178,9 @@ class and labels selectors select into a MetaSet, the way Warp 10 does (DIVERGEN
 bounds are `NaN` when unset and the TTL is in time units. The result is an OrderPreservingBase64
 string. The AES key is the stack's configuration property `warp.aes.metasets` (`hex:` or
 `base64:`, 128, 192 or 256 bits): without it `METASET` and `FETCH` of a MetaSet are disabled, as
-in Warp 10. The influxftl binary sets no configuration property, so neither is enabled there.
+in Warp 10. The binary can supply this property through `INFLUXFTL_CONFIG`, but configured
+Quasar datastore authorization currently refuses both METASET construction and FETCH of a
+MetaSet rather than allowing an unscoped or partially validated alternate path.
 
 ## `UPDATE`, `META`, `METADIFF`, `DELETE`
 

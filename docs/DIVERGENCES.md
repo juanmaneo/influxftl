@@ -393,9 +393,9 @@ these differences:
 
 - **Source of the capabilities.** Warp 10 reads them from the `.cap:` attributes of the token
   of the request (and from the `warp.capabilities.default` configuration). Here the host installs
-  defaults with `Stack::install_default_capabilities` before merging request-token grants. Default
-  values take precedence over token grants and survive `CAPDEL`, including `NULL CAPDEL`, as in
-  Warp 10.
+  defaults with `Stack::install_default_capabilities` before merging request-token grants. Token
+  grants take precedence over defaults; `CAPDEL`, including `NULL CAPDEL`, removes grants and
+  reveals the defaults again, as in Warp 10.
 - **`CAPADD`** needs a `TokenResolver` installed by the host (`Stack::set_token_resolver`) to
   decode tokens; without one every token is `invalid token.`, like an undecodable token in
   Warp 10.
@@ -1121,9 +1121,18 @@ of lists fail with the `ClassCastException` Warp 10 raises after it checks them.
 
 `FETCH`, `FIND`, `FINDSETS`, `FINDSTATS`, `UPDATE`, `META`, `METADIFF` and `DELETE` work on the
 datastore a host connects (InfluxDB 3, or the one in memory) and not on Warp 10's Directory and
-`Store: tokens are accepted and ignored, there is no producer / owner / application, and the
-parameters tied to Warp 10's storage are refused. `METASET` builds and `FETCH` reads MetaSets
-(§39). `docs/DATASTORE.md` lists what is supported. The time range of a fetch is Warp 10's
+Store clients. Unconfigured execution deliberately ignores tokens. Quasar-configured host
+execution enforces the bounded read/write principal slice in
+[README](../README.md#configured-datastore-principals-bounded-slice-not-full-parity), including
+owner/producer/application and label constraints; unsupported token policies and destructive
+InfluxDB scoped deletion fail closed. Unsupported host token-attribute policy settings are
+rejected at startup rather than ignored, even without Quasar keys. Positive token constraints
+match labels only; absence requires the name to be absent from labels and attributes. DELETE
+preserves caller producer filters. Authorization errors omit interpreter snippets in HTTP output
+so token literals are not echoed; typed causes remain available to Rust callers.
+Parameters tied to Warp 10's storage are refused.
+Unconfigured `METASET` builds and `FETCH` reads MetaSets (§39); configured datastore
+authorization refuses both alternate paths. `docs/DATASTORE.md` lists what is supported. The time range of a fetch is Warp 10's
 (`FETCH.computeTimeRange`).
 
 ## 33. `->SSSS` and `SSSS->`
@@ -1330,17 +1339,18 @@ The Thrift structure is written with the compact protocol, gzipped, wrapped with
 (RFC 3394 with the PKCS#7 padding of `CryptoUtils.wrap`) and written in OrderPreservingBase64.
 The divergences:
 
-- The token is recorded, not verified: the runtime reads no Warp 10 token, so the constraints of
-  a read token (`nofind`, `nofetch`, the labels a token adds) do not apply.
+- With no datastore token resolver, the token is recorded, not verified, and read-token
+  constraints do not apply. Configured Quasar datastore authorization refuses METASET creation
+  and FETCH with a MetaSet rather than partially implementing token checks on this alternate path.
 - The gzip bytes come from the Rust deflate, not from Java's zlib, so the output can differ from
   Warp 10's for the same series (the bytes were not compared). The unwrapped content is the same
   structure, and the field order is that of the IDL; interoperability with a Warp 10 `FETCH` has
   not been checked.
 - `FETCH` reads OPB64 strings as AES-wrapped, gzipped compact Thrift and byte arrays as raw
   compact Thrift. It checks expiry and applies the stored metadata and bounds. The token remains
-  recorded but ignored, as the runtime has no token verifier.
-- The key is the configuration property `warp.aes.metasets`. The binary sets no configuration,
-  so there `METASET` and MetaSet-backed `FETCH` are disabled, as Warp 10 is without a key.
+  recorded but ignored in unconfigured execution; configured datastore authorization refuses it.
+- The key is the configuration property `warp.aes.metasets`, supplied by an embedder or through
+  the host's `INFLUXFTL_CONFIG`. Without it, METASET and MetaSet-backed FETCH are disabled.
 - The series limit that Warp 10 applies to the series of `FIND` and `METASET` is not applied,
   as for `FIND`.
 

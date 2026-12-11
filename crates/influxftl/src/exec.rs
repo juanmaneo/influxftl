@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use warpscript::datastore::Datastore;
+use warpscript::datastore_auth::AuthorizationError;
 use warpscript::error::platform::PlatformError;
 use warpscript::functions::json::{JsonError, JsonOptions, to_json};
 use warpscript::stack::CAPABILITIES_PREFIX;
@@ -28,12 +29,17 @@ pub struct Execution {
 }
 
 /// A script that failed.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 #[error("{}", self.report())]
 pub struct ScriptError {
+    /// The typed interpreter failure, when one caused this error. Host-only validation and
+    /// serialization failures may have no interpreter cause. HTTP rendering uses `message`,
+    /// not this cause chain, to avoid disclosing token decoding details.
+    #[source]
+    pub cause: Option<Box<Error>>,
     /// The line of the script that failed, when known.
     pub line: Option<usize>,
-    /// What failed (`Exception at '…' in section […] (…)`).
+    /// A safe authorization message, or interpreter context (`Exception at '…' in section […] (…)`).
     pub message: String,
     /// The number of operations completed before the failure.
     pub ops: u64,
@@ -75,11 +81,23 @@ impl ScriptError {
 
     /// The line, message and execution metrics of a failure of the interpreter.
     fn of(err: &Error, stack: &Stack) -> ScriptError {
-        let (line, message) = match err {
-            Error::Line { line, source } => (Some(*line), source.to_string()),
-            other => (None, other.to_string()),
+        let (line, failure) = match err {
+            Error::Line { line, source } => (Some(*line), source.as_ref()),
+            other => (None, other),
+        };
+        let mut current: &(dyn std::error::Error + 'static) = err;
+        let message = loop {
+            if let Some(authorization) = current.downcast_ref::<AuthorizationError>() {
+                // Interpreter context can contain token literals even when the cause is redacted.
+                break authorization.to_string();
+            }
+            match current.source() {
+                Some(source) => current = source,
+                None => break failure.to_string(),
+            }
         };
         ScriptError {
+            cause: Some(Box::new(err.clone())),
             line,
             message,
             ops: stack.ops(),
@@ -178,6 +196,7 @@ pub(crate) fn execute_with_request_context(
         }
         if stack.depth() != initial_depth + 1 {
             return Err(ScriptError {
+                cause: None,
                 line: None,
                 message: "Each symbol definition must output one element.".to_owned(),
                 ops: stack.ops(),
@@ -220,6 +239,7 @@ pub(crate) fn execute_with_request_context(
     let fetched = stack.fetched_points();
     let response_headers = script_response_headers(&stack);
     let json = to_json(&Value::list(levels), options).map_err(|err| ScriptError {
+        cause: None,
         line: None,
         message: match err {
             JsonError::TooBig => "Resulting JSON is too big.".to_owned(),

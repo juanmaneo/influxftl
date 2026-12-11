@@ -14,6 +14,7 @@ use std::sync::{Mutex, PoisonError};
 
 use indexmap::IndexMap;
 
+use crate::datastore_auth::{AuthorizationError, LabelScope};
 use crate::error::datastore::{DatastoreError, TimeRangeError};
 use crate::error::{Error, Result};
 use crate::format::{parse_long, url_encode};
@@ -141,6 +142,41 @@ pub trait Datastore: std::fmt::Debug + Send + Sync {
     ///
     /// A selector that is not valid, or a datastore that fails.
     fn delete(&self, request: &DeleteRequest) -> Result<Vec<Metadata>>;
+
+    /// Find metadata satisfying both caller selectors and label-only token constraints.
+    /// Apply scope before pagination or returning metadata. Defaults to refusal, never fallback.
+    ///
+    /// # Errors
+    /// Unsupported authorization, selector evaluation or backend failure.
+    fn find_scoped(&self, _selectors: &[Selector], _scope: &LabelScope) -> Result<Vec<Metadata>> {
+        Err(AuthorizationError::UnsupportedBackend("FIND").into())
+    }
+
+    /// Fetch only scoped series, enforcing label-only constraints before reading datapoints
+    /// and before series pagination. Defaults to refusal.
+    ///
+    /// # Errors
+    /// Unsupported authorization, selector evaluation or backend failure.
+    fn fetch_scoped(
+        &self,
+        _request: &FetchRequest,
+        _scope: &LabelScope,
+    ) -> Result<Vec<GeoTimeSerie>> {
+        Err(AuthorizationError::UnsupportedBackend("FETCH").into())
+    }
+
+    /// Delete only scoped series. Scope must be enforced at mutation time, not just by a
+    /// prior directory lookup. Defaults to refusal; a coarse table-drop backend must refuse.
+    ///
+    /// # Errors
+    /// Unsupported authorization, selector evaluation or backend failure.
+    fn delete_scoped(
+        &self,
+        _request: &DeleteRequest,
+        _scope: &LabelScope,
+    ) -> Result<Vec<Metadata>> {
+        Err(AuthorizationError::UnsupportedBackend("DELETE").into())
+    }
 }
 
 /// A value of a datapoint, owned so that the datastore can be shared.
@@ -232,13 +268,22 @@ impl MemoryDatastore {
 
     /// The indexes of the stored series that any of the selectors selects, sorted by class
     /// then labels.
-    fn selected(stored: &[Stored], selectors: &[Selector]) -> Result<Vec<usize>> {
+    fn selected(
+        stored: &[Stored],
+        selectors: &[Selector],
+        scope: Option<&LabelScope>,
+    ) -> Result<Vec<usize>> {
         let matchers: Vec<MetadataSelectorMatcher> = selectors
             .iter()
             .map(|selector| MetadataSelectorMatcher::new(&selector.text()))
             .collect::<Result<_>>()?;
         let mut selected = Vec::new();
         for (index, series) in stored.iter().enumerate() {
+            if let Some(constraints) = scope
+                && !constraints.matches(&series.metadata)?
+            {
+                continue;
+            }
             let mut matches = false;
             for matcher in &matchers {
                 matches |= matcher.matches(&series.metadata)?;
@@ -352,19 +397,27 @@ fn position_of(stored: &mut Vec<Stored>, metadata: &Metadata) -> usize {
     stored.len() - 1
 }
 
-impl Datastore for MemoryDatastore {
-    fn find(&self, selectors: &[Selector]) -> Result<Vec<Metadata>> {
+impl MemoryDatastore {
+    fn find_with_scope(
+        &self,
+        selectors: &[Selector],
+        scope: Option<&LabelScope>,
+    ) -> Result<Vec<Metadata>> {
         let stored = self.lock();
-        let selected = MemoryDatastore::selected(&stored, selectors)?;
+        let selected = MemoryDatastore::selected(&stored, selectors, scope)?;
         Ok(selected
             .into_iter()
             .map(|index| stored[index].metadata.clone())
             .collect())
     }
 
-    fn fetch(&self, request: &FetchRequest) -> Result<Vec<GeoTimeSerie>> {
+    fn fetch_with_scope(
+        &self,
+        request: &FetchRequest,
+        scope: Option<&LabelScope>,
+    ) -> Result<Vec<GeoTimeSerie>> {
         let stored = self.lock();
-        let selected = MemoryDatastore::selected(&stored, &request.selectors)?;
+        let selected = MemoryDatastore::selected(&stored, &request.selectors, scope)?;
         let mut fetched = Vec::new();
         for index in selected
             .into_iter()
@@ -392,7 +445,7 @@ impl Datastore for MemoryDatastore {
         Ok(fetched)
     }
 
-    fn update(&self, series: &[GeoTimeSerie]) -> Result<()> {
+    fn write_series(&self, series: &[GeoTimeSerie]) -> Result<()> {
         if series
             .iter()
             .any(|gts| gts.metadata.name.as_deref().is_none_or(str::is_empty))
@@ -416,7 +469,7 @@ impl Datastore for MemoryDatastore {
         Ok(())
     }
 
-    fn update_metadata(&self, metadata: &[Metadata], delta: bool) -> Result<()> {
+    fn write_metadata(&self, metadata: &[Metadata], delta: bool) -> Result<()> {
         if metadata
             .iter()
             .any(|m| m.name.as_deref().is_none_or(str::is_empty))
@@ -441,9 +494,13 @@ impl Datastore for MemoryDatastore {
         Ok(())
     }
 
-    fn delete(&self, request: &DeleteRequest) -> Result<Vec<Metadata>> {
+    fn delete_with_scope(
+        &self,
+        request: &DeleteRequest,
+        scope: Option<&LabelScope>,
+    ) -> Result<Vec<Metadata>> {
         let mut stored = self.lock();
-        let selected = MemoryDatastore::selected(&stored, &request.selectors)?;
+        let selected = MemoryDatastore::selected(&stored, &request.selectors, scope)?;
         let deleted: Vec<Metadata> = selected
             .iter()
             .map(|&index| stored[index].metadata.clone())
@@ -467,6 +524,44 @@ impl Datastore for MemoryDatastore {
             }
         }
         Ok(deleted)
+    }
+}
+
+impl Datastore for MemoryDatastore {
+    fn find(&self, selectors: &[Selector]) -> Result<Vec<Metadata>> {
+        self.find_with_scope(selectors, None)
+    }
+
+    fn fetch(&self, request: &FetchRequest) -> Result<Vec<GeoTimeSerie>> {
+        self.fetch_with_scope(request, None)
+    }
+
+    fn update(&self, series: &[GeoTimeSerie]) -> Result<()> {
+        self.write_series(series)
+    }
+
+    fn update_metadata(&self, metadata: &[Metadata], delta: bool) -> Result<()> {
+        self.write_metadata(metadata, delta)
+    }
+
+    fn delete(&self, request: &DeleteRequest) -> Result<Vec<Metadata>> {
+        self.delete_with_scope(request, None)
+    }
+
+    fn find_scoped(&self, selectors: &[Selector], scope: &LabelScope) -> Result<Vec<Metadata>> {
+        self.find_with_scope(selectors, Some(scope))
+    }
+
+    fn fetch_scoped(
+        &self,
+        request: &FetchRequest,
+        scope: &LabelScope,
+    ) -> Result<Vec<GeoTimeSerie>> {
+        self.fetch_with_scope(request, Some(scope))
+    }
+
+    fn delete_scoped(&self, request: &DeleteRequest, scope: &LabelScope) -> Result<Vec<Metadata>> {
+        self.delete_with_scope(request, Some(scope))
     }
 }
 

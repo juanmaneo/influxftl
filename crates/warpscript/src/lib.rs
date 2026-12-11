@@ -31,6 +31,7 @@ pub mod curvefit;
 #[cfg(test)]
 mod curvefit_tests;
 pub mod datastore;
+pub mod datastore_auth;
 #[cfg(test)]
 mod datastore_tests;
 pub mod distribution;

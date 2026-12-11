@@ -1,0 +1,334 @@
+// Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
+// Derived from Warp 10 (Copyright 2018-2026 SenX S.A.S., Apache-2.0), ported to Rust and modified.
+
+//! Optional datastore principals, independent of capability grants. Unconfigured stacks retain
+//! legacy token-ignoring behavior. Configured stacks refuse unsupported token policies.
+
+use std::fmt;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+
+use crate::datastore::Selector;
+use crate::gts::Metadata;
+use crate::quasar::{QuasarError, ReadToken, StringMap, WriteToken};
+use crate::selector::Selector as ValueSelector;
+use crate::{Result, Stack};
+
+const RESERVED: [&str; 3] = [".owner", ".producer", ".app"];
+
+/// An authenticated token decoder used exclusively for datastore access.
+///
+/// Implementations must validate integrity, type, expiry and configured revocations on every
+/// call. Returning a token does not bypass runtime policy and identifier validation.
+pub trait DatastoreTokenResolver {
+    /// Decode a valid read token, retaining typed validation failures.
+    ///
+    /// # Errors
+    /// An invalid, expired, revoked or wrong-kind token.
+    fn read_token(&self, token: &str) -> Result<ReadToken>;
+    /// Decode a valid write token, retaining typed validation failures.
+    ///
+    /// # Errors
+    /// An invalid, expired, revoked or wrong-kind token.
+    fn write_token(&self, token: &str) -> Result<WriteToken>;
+}
+
+/// A shared Quasar cause. Equality denotes the same rejection, not formatted error text.
+#[derive(Debug, Clone)]
+pub struct TokenRejection(Arc<QuasarError>);
+
+impl From<QuasarError> for TokenRejection {
+    fn from(source: QuasarError) -> Self {
+        Self(Arc::new(source))
+    }
+}
+
+impl PartialEq for TokenRejection {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Display for TokenRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid datastore token")
+    }
+}
+
+impl std::error::Error for TokenRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// Typed failures of datastore principal validation and enforcement. Token values are redacted.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AuthorizationError {
+    /// Integrity, type, lifetime or revocation validation failed.
+    #[error("{0}")]
+    InvalidToken(#[source] TokenRejection),
+    /// A token selector could not be parsed or evaluated; details remain in the typed source.
+    #[error("invalid datastore token selector")]
+    InvalidSelector(#[source] Box<crate::Error>),
+    /// A UUID field was not exactly 16 bytes.
+    #[error("invalid datastore token identifier: {0}")]
+    InvalidIdentifier(&'static str),
+    /// A flag or policy this slice cannot safely implement.
+    #[error("unsupported datastore token policy: {0}")]
+    UnsupportedPolicy(String),
+    /// The token explicitly forbids the operation (attribute presence, regardless of value).
+    #[error("datastore token forbids {0}")]
+    Forbidden(&'static str),
+    /// Deletion requires a write token whose producer is its owner.
+    #[error("datastore deletion requires producer and owner to be equal")]
+    DelegatedDelete,
+    /// The backend has not implemented label-only access constraints for this operation.
+    #[error("datastore does not support authorized {0}")]
+    UnsupportedBackend(&'static str),
+}
+
+#[derive(Debug)]
+enum Constraint {
+    Values(Vec<String>),
+    Selector(String),
+}
+
+/// A conjunction of token constraints on labels. Positive matches never fall back to
+/// attributes; absence requires a name to be absent from both labels and attributes.
+///
+/// Backends must apply this in addition to the caller selectors, before pagination, data
+/// reads or mutation. An empty scope intentionally grants unrestricted label access, matching
+/// a read token with empty owner/producer/application lists and no label selectors.
+#[derive(Debug)]
+pub struct LabelScope {
+    constraints: IndexMap<String, Constraint>,
+}
+
+impl LabelScope {
+    /// Whether metadata satisfies every constraint. Attributes cannot supply missing labels,
+    /// but a present attribute prevents an absence selector from matching.
+    ///
+    /// # Errors
+    /// Invalid token selector syntax or a regular-expression evaluation failure.
+    pub fn matches(&self, metadata: &Metadata) -> Result<bool> {
+        for (name, constraint) in &self.constraints {
+            let actual = metadata.labels.get(name);
+            let matched = match constraint {
+                Constraint::Values(values) => actual.is_some_and(|value| values.contains(value)),
+                Constraint::Selector(text) if text.is_empty() || text == "=" => {
+                    actual.is_none() && !metadata.attributes.contains_key(name)
+                }
+                Constraint::Selector(text) => match actual {
+                    Some(value) => ValueSelector::parse(text)
+                        .and_then(|selector| selector.matches(value))
+                        .map_err(|source| AuthorizationError::InvalidSelector(Box::new(source)))?,
+                    None => false,
+                },
+            };
+            if !matched {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn constrain_read_selectors(&self, selectors: &mut [Selector]) {
+        for selector in selectors.iter_mut() {
+            // Read tokens override even unrestricted identity dimensions, as in
+            // Tokens.labelSelectorsFromReadToken. DELETE retains caller producer filters.
+            selector
+                .labels
+                .retain(|name, _| !RESERVED.contains(&name.as_str()));
+        }
+        self.constrain_selectors(selectors);
+    }
+
+    pub(crate) fn constrain_selectors(&self, selectors: &mut [Selector]) {
+        for selector in selectors {
+            // Enforce token constraints separately to prevent positive attribute fallback.
+            selector
+                .labels
+                .retain(|name, _| !self.constraints.contains_key(name));
+        }
+    }
+}
+
+pub(crate) struct ReadPrincipal {
+    pub(crate) scope: LabelScope,
+    pub(crate) expose: bool,
+}
+
+pub(crate) struct WritePrincipal {
+    labels: StringMap,
+    owner: String,
+    producer: String,
+    application: String,
+    pub(crate) expose: bool,
+}
+
+fn uuid(bytes: &[u8], field: &'static str) -> Result<String> {
+    if bytes.len() != 16 {
+        return Err(AuthorizationError::InvalidIdentifier(field).into());
+    }
+    let hex = crate::encoding::hex_encode(bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn policies(attributes: Option<&StringMap>, operation: &'static str) -> Result<bool> {
+    let mut expose = false;
+    if let Some(entries) = attributes {
+        for (name, _) in entries {
+            let denied = match name.as_str() {
+                ".nofind" => matches!(operation, "FIND" | "FETCH"),
+                ".nofetch" => operation == "FETCH",
+                ".noupdate" => operation == "UPDATE",
+                ".nometa" => operation == "META",
+                ".nodelete" => operation == "DELETE",
+                ".expose" => {
+                    expose = true;
+                    false
+                }
+                _ if name.starts_with(".cap:") || !name.starts_with('.') => false,
+                _ => return Err(AuthorizationError::UnsupportedPolicy(name.clone()).into()),
+            };
+            if denied {
+                return Err(AuthorizationError::Forbidden(operation).into());
+            }
+        }
+    }
+    Ok(expose)
+}
+
+pub(crate) fn read_principal(
+    resolver: &dyn DatastoreTokenResolver,
+    token: &str,
+    operation: &'static str,
+) -> Result<ReadPrincipal> {
+    let record = resolver.read_token(token)?;
+    let expose = policies(record.attributes.as_ref(), operation)?;
+    for (unsupported, selected) in [
+        ("lookup", record.lookup == Some(true)),
+        ("groovy", record.groovy == Some(true)),
+        ("maxFetchSize", record.max_fetch_size.is_some()),
+        ("dataviz", record.dataviz == Some(true)),
+        (
+            "hooks",
+            record.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()),
+        ),
+    ] {
+        if selected {
+            return Err(AuthorizationError::UnsupportedPolicy(unsupported.into()).into());
+        }
+    }
+    let mut constraints = IndexMap::new();
+    for (name, text) in record.labels.into_iter().flatten() {
+        if !RESERVED.contains(&name.as_str()) {
+            ValueSelector::parse(&text)
+                .map_err(|source| AuthorizationError::InvalidSelector(Box::new(source)))?;
+            constraints.insert(name, Constraint::Selector(text));
+        }
+    }
+    for (name, identifiers, field) in [
+        (".owner", &record.owners, "owner"),
+        (".producer", &record.producers, "producer"),
+    ] {
+        if !identifiers.is_empty() {
+            let values = identifiers
+                .iter()
+                .map(|bytes| uuid(bytes, field))
+                .collect::<Result<Vec<_>>>()?;
+            constraints.insert(name.into(), Constraint::Values(values));
+        }
+    }
+    if !record.apps.is_empty() {
+        constraints.insert(".app".into(), Constraint::Values(record.apps));
+    }
+    Ok(ReadPrincipal {
+        scope: LabelScope { constraints },
+        expose,
+    })
+}
+
+pub(crate) fn write_principal(
+    stack: &Stack,
+    token: &str,
+    operation: &'static str,
+) -> Result<Option<WritePrincipal>> {
+    let Some(resolver) = stack.datastore_token_resolver() else {
+        return Ok(None);
+    };
+    let record = resolver.write_token(token)?;
+    let expose = policies(record.attributes.as_ref(), operation)?;
+    if record.lookup == Some(true)
+        || record
+            .indices
+            .as_ref()
+            .is_some_and(|indices| !indices.is_empty())
+        || record.app_name.is_empty()
+    {
+        return Err(AuthorizationError::UnsupportedPolicy(
+            "lookup, indices or empty application".into(),
+        )
+        .into());
+    }
+    let owner = uuid(&record.owner_id, "owner")?;
+    let producer = uuid(&record.producer_id, "producer")?;
+    if operation == "DELETE" && owner != producer {
+        return Err(AuthorizationError::DelegatedDelete.into());
+    }
+    let mut labels = record.labels.unwrap_or_else(IndexMap::new);
+    labels.retain(|name, _| !RESERVED.contains(&name.as_str()));
+    Ok(Some(WritePrincipal {
+        labels,
+        owner,
+        producer,
+        application: record.app_name,
+        expose,
+    }))
+}
+
+impl WritePrincipal {
+    pub(crate) fn stamp(&self, metadata: &mut Metadata) {
+        metadata.labels.extend(self.labels.clone());
+        metadata.labels.insert(".owner".into(), self.owner.clone());
+        metadata
+            .labels
+            .insert(".producer".into(), self.producer.clone());
+        metadata
+            .labels
+            .insert(".app".into(), self.application.clone());
+    }
+
+    pub(crate) fn delete_scope(&self) -> LabelScope {
+        let mut constraints: IndexMap<String, Constraint> = self
+            .labels
+            .iter()
+            .map(|(name, value)| (name.clone(), Constraint::Values(vec![value.clone()])))
+            .collect();
+        constraints.insert(
+            ".owner".into(),
+            Constraint::Values(vec![self.owner.clone()]),
+        );
+        constraints.insert(
+            ".app".into(),
+            Constraint::Values(vec![self.application.clone()]),
+        );
+        LabelScope { constraints }
+    }
+}
+
+pub(crate) fn hide_identity(metadata: &mut Metadata, expose: bool) {
+    if !expose {
+        metadata.labels.shift_remove(".owner");
+        metadata.labels.shift_remove(".producer");
+    }
+}

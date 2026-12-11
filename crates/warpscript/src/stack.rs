@@ -248,6 +248,7 @@ pub struct Stack {
     /// `None` outside `GUARD`. `None` entries stand for Java's `null` name.
     exported_capabilities: Option<Vec<Option<String>>>,
     token_resolver: Option<Rc<dyn TokenResolver>>,
+    datastore_token_resolver: Option<Rc<dyn crate::datastore_auth::DatastoreTokenResolver>>,
     interactive_writer: Option<InteractiveWriter>,
     /// `IMPORT` rules, longest alias first (`ATTRIBUTE_IMPORT_RULES`).
     import_rules: Vec<(String, String)>,
@@ -301,6 +302,7 @@ impl Stack {
             default_capabilities: IndexMap::new(),
             exported_capabilities: None,
             token_resolver: None,
+            datastore_token_resolver: None,
             interactive_writer: None,
             import_rules: Vec::new(),
             config: IndexMap::new(),
@@ -726,6 +728,22 @@ impl Stack {
     /// Install (or remove) the secure script codec.
     pub fn set_secure_codec(&mut self, codec: Option<Rc<dyn SecureCodec>>) {
         self.secure_codec = codec;
+    }
+
+    /// The optional datastore principal decoder, independent of capability resolution.
+    pub fn datastore_token_resolver(
+        &self,
+    ) -> Option<Rc<dyn crate::datastore_auth::DatastoreTokenResolver>> {
+        self.datastore_token_resolver.clone()
+    }
+
+    /// Configure datastore authorization. `None` deliberately preserves legacy token-ignoring
+    /// behavior; a configured resolver must authenticate tokens before returning principals.
+    pub fn set_datastore_token_resolver(
+        &mut self,
+        resolver: Option<Rc<dyn crate::datastore_auth::DatastoreTokenResolver>>,
+    ) {
+        self.datastore_token_resolver = resolver;
     }
 
     /// The datastore the script works on, if one is connected.
