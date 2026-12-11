@@ -497,7 +497,10 @@ are not written by `influxftl` (no `value_type`) are ignored, and so are those I
 `FETCH` reads each series with `ORDER BY time DESC` over `[start, end]` (a tick holds the 1000
 nanoseconds from its microsecond), a `LIMIT` when only `count` and `skip` thin it, and the
 boundaries with one more query each, then applies `skip`, `timestep`, `step` and `count` like the
-datastore in memory. `type` is a condition on `value_type`.
+datastore in memory. `type` is a condition on `value_type`. Bucket arithmetic is exact before
+intersection with signed 64-bit nanoseconds: out-of-domain ranges are empty, partially
+representable edge ticks include only their own nanoseconds, and pre/post boundaries remain
+relative to the requested ticks even when those ticks are outside storage.
 
 The series of a table are found with `SELECT DISTINCT` over its tag columns (InfluxDB 3 Core
 has no series index to ask), a scan of those columns each time a function needs them, and a

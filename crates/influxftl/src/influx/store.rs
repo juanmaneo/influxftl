@@ -452,9 +452,12 @@ impl InfluxDatastore {
             .filter(|name| table.columns.contains(*name))
             .map(identifier),
         );
-        // A datapoint belongs to the tick its nanoseconds are in.
-        let first = nanoseconds_saturating(request.start);
-        let last = nanoseconds_saturating(request.end).saturating_add(999);
+        // Expand whole microsecond buckets before intersecting the storage domain. Saturating
+        // first would widen the lower-edge end bucket and shift boundary reads.
+        let first = i128::from(request.start) * 1000;
+        let last = i128::from(request.end) * 1000 + 999;
+        let minimum = i128::from(i64::MIN);
+        let maximum = i128::from(i64::MAX);
         let query = |extra: String, order: &str, limit: Option<usize>| {
             let mut conditions = conditions.clone();
             conditions.push(extra);
@@ -466,21 +469,30 @@ impl InfluxDatastore {
                 limit.map_or_else(String::new, |limit| format!(" LIMIT {limit}")),
             )
         };
-        let within = format!(
-            "time >= {} AND time <= {}",
-            timestamp(first),
-            timestamp(last)
-        );
-        // Without thinning, the datapoints that are skipped and kept are all that are needed.
-        let limit = (request.step <= 1 && request.timestep.is_none())
-            .then_some(request.count)
-            .flatten()
-            .map(|count| length(request.skip).saturating_add(length(count)));
-        let range = self.read_datapoints(&query(within, "DESC", limit))?;
+        let range = if first.max(minimum) <= last.min(maximum) {
+            let within = format!(
+                "time >= {} AND time <= {}",
+                timestamp(first.max(minimum)),
+                timestamp(last.min(maximum))
+            );
+            // Without thinning, only the skipped and retained datapoints need reading.
+            let limit = (request.step <= 1 && request.timestep.is_none())
+                .then_some(request.count)
+                .flatten()
+                .map(|count| length(request.skip).saturating_add(length(count)));
+            self.read_datapoints(&query(within, "DESC", limit))?
+        } else {
+            Vec::new()
+        };
         let mut points = thin_range(range, request);
-        if request.boundary_post > 0 {
+        if request.boundary_post > 0 && last < maximum {
+            let condition = if last < minimum {
+                format!("time >= {}", timestamp(minimum))
+            } else {
+                format!("time > {}", timestamp(last))
+            };
             let mut after = self.read_datapoints(&query(
-                format!("time > {}", timestamp(last)),
+                condition,
                 "ASC",
                 Some(length(request.boundary_post)),
             ))?;
@@ -488,9 +500,14 @@ impl InfluxDatastore {
             after.append(&mut points);
             points = after;
         }
-        if request.boundary_pre > 0 {
+        if request.boundary_pre > 0 && first > minimum {
+            let condition = if first > maximum {
+                format!("time <= {}", timestamp(maximum))
+            } else {
+                format!("time < {}", timestamp(first))
+            };
             points.extend(self.read_datapoints(&query(
-                format!("time < {}", timestamp(first)),
+                condition,
                 "DESC",
                 Some(length(request.boundary_pre)),
             ))?);
@@ -667,11 +684,6 @@ fn named(metadata: &Metadata) -> Result<&str, DatastoreError> {
         .as_deref()
         .filter(|name| !name.is_empty())
         .ok_or(DatastoreError::Unnamed)
-}
-
-/// The nanoseconds of a tick, saturated when they do not fit.
-fn nanoseconds_saturating(tick: i64) -> i64 {
-    tick.saturating_mul(1000)
 }
 
 impl Datastore for InfluxDatastore {

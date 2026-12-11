@@ -14,8 +14,9 @@ pub fn literal(text: &str) -> String {
 }
 
 /// A timestamp literal of `nanoseconds` since the epoch.
-pub fn timestamp(nanoseconds: i64) -> String {
-    format!("arrow_cast({nanoseconds}, 'Timestamp(Nanosecond, None)')")
+pub fn timestamp(nanoseconds: impl Into<i128>) -> String {
+    let value = nanoseconds.into();
+    format!("arrow_cast({value}, 'Timestamp(Nanosecond, None)')")
 }
 
 /// A tick (in microseconds) as nanoseconds, or `None` when they do not fit 64 bits.
