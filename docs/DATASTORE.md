@@ -4,7 +4,7 @@ Warp 10 reads and writes through its own storage (Directory and Store clients, a
 request). `influxftl` replaces storage with InfluxDB 3 and its service credential; configured
 host execution additionally enforces the bounded Quasar principal slice described under Tokens.
 The datastore functions are therefore adapted rather than ported to the letter. This page says
-what scripts and metadata HTTP callers can rely on.
+what scripts and data HTTP callers can rely on.
 
 ## The host contract
 
@@ -14,8 +14,8 @@ what scripts and metadata HTTP callers can rely on.
 |-------------------|-------------------------------|--------------------------------------------------------------------|
 | `find`            | `FIND`, `FINDSETS`, `FINDSTATS`, `DELETE` | the metadata of the series a selector selects, by class then labels |
 | `fetch`           | `FETCH`, `FETCHLONG`…         | the datapoints of a `FetchRequest`, most recent first               |
-| `update`          | `UPDATE`                      | write datapoints (those at the same ticks are replaced)             |
-| `update_metadata` | `META`, `METADIFF`            | replace or change attributes; creates unknown series                |
+| `update`          | `UPDATE`, HTTP update        | write datapoints (those at the same ticks are replaced)             |
+| `update_metadata` | `META`, `METADIFF`, HTTP update attributes | replace or change attributes; creates unknown series                |
 | `delete`          | `DELETE`                      | delete a range of ticks, or everything (series included)            |
 
 Configured datastore principals use the additional `find_scoped`, `fetch_scoped` and
@@ -34,6 +34,11 @@ its `find`/`fetch` methods enforce label-only scope through the backend's scoped
 an unscoped fallback. Those methods return owned, **unredacted** metadata. Record any original
 output structure needed by an encoding, then call `redact_metadata` before exposing it. Script
 FIND/FETCH and the HTTP metadata endpoint share this API; there are no separate HTTP policies.
+
+`WritePrincipal::authorize(resolver, token, WriteOperation::Update/Meta/Delete)` validates a write
+token without inspecting input or contacting storage. `stamp` overrides caller labels with literal
+token labels, then forces canonical owner/producer UUIDs and the application. Script writes and
+HTTP text ingress share this production API; HTTP never opts into the unconfigured script fallback.
 
 `MemoryDatastore` implements it in memory: it is the reference of the semantics below, and what
 `INFLUXFTL_DATASTORE=memory` connects to the `influxftl` binary (data lasts as long as the
@@ -160,6 +165,125 @@ encoding layers, pagination/overlap, form/query/header precedence, identity visi
 scope, private authentication/regex/backend failures, authentication-before-selector errors,
 empty pages without directory access, original label-block preservation, HEAD/CORS (including
 early rejections) and explicit refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
+
+## HTTP `POST /api/v0/update`
+
+This is a **bounded, source-verified** Warp 10 **3.5.0** text-ingress port. Reference sources:
+[`StandaloneIngressHandler`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/standalone/StandaloneIngressHandler.java),
+[`Ingress`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/continuum/ingress/Ingress.java),
+[`GTSHelper.parse`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/continuum/gts/GTSHelper.java),
+`Constants`, `Configuration`, `MetadataUtils` and `AcceleratorConfig`. This is not full ingress,
+quota, plugin, replication or token-policy parity.
+
+### Requests, authentication and identity
+
+- Use **POST** to `/api/v0/update`, with a write token in `X-Warp10-Token`. The reference path
+  credential `/api/v0/update/<token>` is also accepted, percent-decoded once, and takes precedence
+  over the header even if invalid. Prefer the header: URL credentials can leak through access logs.
+  Header names are case-insensitive; the first duplicate header wins, like servlet `getHeader`.
+- There are **no query parameters** in either reference update handler. Any nonempty query here
+  returns `400`, including `token`, `now`, `timeshift`, `ignoor`, or unknown options; query credentials
+  never authorize a write. The body is GTS text, not a form or a script.
+- Configured Quasar validation is mandatory, even for an empty/comment-only body. Missing,
+  malformed, wrong-key, wrong-kind, expired or startup-TRL-revoked tokens, malformed identifiers,
+  denied operations and unsupported token policies return `403`. Without Quasar this endpoint
+  refuses access, unlike legacy script `UPDATE`. The exec bearer, capabilities and legacy token map
+  do not authorize ingress.
+- `.noupdate` denies on **presence**, even with value `false`. Other operation denial flags do not
+  deny UPDATE; in particular, `.nometa` applies to META, not attributes embedded in an UPDATE,
+  matching the reference. Delegated writes (different owner and producer) are valid. Unsupported
+  policies including `.scope`, `.maxsize`, `.maxpast`, `.maxfuture`, `.ignoor`, `.fdbtp`,
+  `accel.nocache` and `accel.nopersist` fail closed. The last two are policies despite lacking a dot.
+- Every series receives literal token labels, overriding text labels. Canonical `.owner`,
+  `.producer`, and `.app` are then forced from the validated token, overriding both text labels
+  and conflicting reserved labels inside the token. Continuations reuse the stamped identity.
+
+### Supported text and headers
+
+The existing public `warpscript::gtsparse::parse_line` parses:
+
+```text
+10/48.0:2.0/123 cpu{host=a}{unit=percent} 42
+=11// 2.5
+=12// T
+=13// 'quoted%20UTF-8%20text'
+```
+
+- The four storage scalars are LONG, DOUBLE (including parsed decimal values), BOOLEAN and STRING.
+  Different types may be interleaved on the same series. Points are sent to storage in **input
+  order**, not grouped globally by type; the final input at a repeated tick wins. Typed reads
+  must not recover an overwritten type. The HTTP adapter does not run generated WarpScript.
+- Names, labels, attributes and quoted strings use the existing parser's percent decoding.
+  Quoted text stays data, including quotes, newlines encoded as `%0A`, and script-looking content.
+  Missing location/elevation, numeric HHCode locations, finite decimal latitude/longitude and
+  integer elevation are supported. Non-finite coordinates and scalar values are rejected before
+  storage; an empty location is not a NaN input.
+- `=...` continuation and the parser's implicit reuse of preceding metadata are supported.
+  Empty lines and `#` comments are ignored after Java-style trimming (characters through U+0020).
+  LF, CRLF and CR line endings are accepted. Missing ticks use a single request-time microsecond
+  clock; `T+delta` / `T-delta` are relative to that same clock.
+- `X-Warp10-Timeshift` accepts a signed decimal `i64` in microseconds, added to all timestamps,
+  including explicit and relative ticks, with Java-long wrapping. ISO duration timeshifts are refused.
+- Attribute blocks require **`ingress.parse.attributes=true`** in `INFLUXFTL_CONFIG`. Without it
+  (or with `false`) blocks return `400`, rather than the reference's silent discard. A supplied
+  block replaces all attributes; `{}` clears them. Omission, including on subsequent calls,
+  preserves stored attributes. Delta attributes and empty-valued entries such as `{key=}` are
+  explicitly refused: the current datastore API would otherwise remove empty values during full
+  replacement. Attribute names cannot hide labels, including token-stamped identities.
+- Gzip is decoded by the existing bounded reader, selected by `Content-Type: application/gzip`
+  or `Content-Encoding: gzip`. Identity encoding also works. Both compressed and decompressed
+  bodies have the existing 64 MiB limit. Chunked transfer is not supported; send `Content-Length`.
+- Fixed ceilings: 65,536 UTF-8 bytes per string value; class names 1,024 UTF-16 units; label
+  key/value total 2,048 UTF-16 units plus the reference's reserved identity allowance (91);
+  attribute key/value total 8,192 UTF-16 units. Metadata is checked on every line, not only above
+  the reference's fast-path threshold. These are deliberately conservative safety checks.
+
+### Responses, explicit refusals and failure semantics
+
+Success is `200` with an **empty body**, including an authenticated empty update without a
+connected datastore. A nonempty valid update without a datastore returns `500`. Unsupported
+methods return `405` with `Allow: POST,OPTIONS`; HEAD suppresses the entity, including early
+framing/decoding errors. OPTIONS uses the existing public preflight without authentication.
+Ingress responses, including early recognized framing errors, carry `Access-Control-Allow-Origin: *`.
+
+Malformed or unsupported input returns `400`; backend/metadata-write failure returns `500`.
+Framing/body limits retain the existing statuses (`411`, `413`, `415`, `431` where applicable).
+Typed errors retain parser, Quasar, UTF-8, numeric, gzip I/O and backend causes until the HTTP
+boundary. Responses expose neither credentials nor input lines, policy values, decoder details,
+backend messages or stack traces. Authentication failures use `Missing or invalid token.`;
+backend failures use `Update failed.`. Early framing/decoding failures use `Invalid update request.`.
+
+**Refused:** all nonempty queries; `X-Warp10-Attributes` (including delta mode),
+`X-Warp10-Accelerator`, `X-Warp10-Datalog`, `X-Warp10-Update-Signature`, `X-Warp10-Now`,
+and all other `X-Warp10-*` headers except Token and Timeshift. Although both reference handlers
+contain a base-time-header branch, the **3.5.0 `Constants` map omits `http.header.now`**, so this
+port does not invent a working mapping. Binary, nested-encoder, `HH:`, `Q:`, custom value encoders
+and delete-marker values are outside this core-text slice, not silently coerced.
+
+The following configured properties cause `400` on update rather than being silently ignored,
+**even when false/empty**: `ingress.maxpast.default/override`, `ingress.maxfuture.default/override`,
+`ingress.outofrange.ignore`, `ingress.attributes.allowdelta`, `ingress.plugin.class`,
+`ingress.value.maxsize`, `standalone.value.maxsize`, `ingress.activity.update/meta/window`,
+`warp.class.maxsize`, `warp.labels.maxsize`, `warp.attributes.maxsize`,
+`warp.relax.value.maxsize`, `warp.relax.metadata.maxsize`, `warp.update.disabled`,
+`http.header.token`, `http.header.token.UPDATE`, `http.header.attributes`, `http.header.now`,
+`accelerator`, `accelerator.default.write`, `accelerator.ephemeral`, `datalog.manager`,
+and `fdb.use.tenant.prefix`. The supported attribute opt-in accepts only `true` or `false`.
+This is endpoint refusal, not startup validation or implementation of these policies.
+
+**Mutation boundary:** the complete request is parsed, authorized and validated before the first
+write. A bad late line therefore writes nothing, unlike the reference streaming handler's possible
+accepted prefix. Once storage starts this is **not a transaction**: datapoints are written first,
+then supplied attribute replacements. Backend batches can partially succeed, and metadata failure
+can leave datapoints committed; a `500` does not prove rollback. Concurrent requests have no shared
+snapshot. Input buffering also consumes more memory than the reference's streaming encoder.
+
+`crates/influxftl/tests/http_update.rs` drives the configured public TCP server, generated Quasar
+credentials, Memory, a refusing backend and the real `InfluxDatastore` + `HttpTransport` against a
+wire-level backend mock. It covers all ordered scalar type pairs, identities, continuations,
+attributes, gzip, timeshift, request clocks, revocation, failures, limits and refusals. The wire
+check verifies ordered line protocol, stamped metadata and `accept_partial=false`. No database
+is provisioned and no live Core/Warp 10 oracle run is claimed for this endpoint.
 
 ## InfluxDB 3
 

@@ -33,8 +33,8 @@ use crate::datastore::{
     get_timestamp, length,
 };
 use crate::datastore_auth::{
-    AuthorizationError, ReadOperation, ReadPrincipal, WritePrincipal, hide_identity,
-    write_principal,
+    AuthorizationError, ReadOperation, ReadPrincipal, WriteOperation, WritePrincipal,
+    hide_identity, write_principal,
 };
 use crate::encoder::GtsEncoder;
 use crate::encoding::{hex_decode, opb64_decode, opb64_encode};
@@ -959,7 +959,7 @@ fn update(stack: &mut Stack) -> Result<()> {
     let Value::String(token) = stack.pop()? else {
         return Err(fail(NAME, "expects a token on top of the stack."));
     };
-    let principal = write_principal(stack, &token, "UPDATE")?;
+    let principal = write_principal(stack, &token, WriteOperation::Update)?;
     let elements = match stack.pop()? {
         Value::List(list) => list.borrow().clone(),
         element @ (Value::Gts(_) | Value::Encoder(_)) => vec![element],
@@ -1020,7 +1020,7 @@ fn meta(stack: &mut Stack, name: &str, delta: bool) -> Result<()> {
     let Value::String(token) = stack.pop()? else {
         return Err(fail(name, "expects a token."));
     };
-    let principal = write_principal(stack, &token, "META")?;
+    let principal = write_principal(stack, &token, WriteOperation::Meta)?;
     let metadata = |element: &Value| match element {
         Value::Gts(gts) => Some(gts.borrow().metadata.clone()),
         Value::Encoder(encoder) => Some(encoder.borrow().metadata.clone()),
@@ -1111,7 +1111,7 @@ fn delete(stack: &mut Stack) -> Result<()> {
     let Value::String(token) = stack.pop()? else {
         return Err(fail(NAME, "expects a token below the selector."));
     };
-    let principal = write_principal(stack, &token, "DELETE")?;
+    let principal = write_principal(stack, &token, WriteOperation::Delete)?;
     let scope = principal.as_ref().map(WritePrincipal::delete_scope);
     let mut selectors = vec![selector_of_text(&selector)?];
     if let Some(constraints) = &scope {

@@ -240,7 +240,31 @@ impl ReadPrincipal {
     }
 }
 
-pub(crate) struct WritePrincipal {
+/// A write operation whose denial flags are checked before any mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteOperation {
+    /// Datapoint ingress.
+    Update,
+    /// Attribute replacement or delta updates.
+    Meta,
+    /// Scoped deletion, requiring equal owner and producer.
+    Delete,
+}
+
+impl WriteOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Update => "UPDATE",
+            Self::Meta => "META",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// An authenticated write identity. Create a fresh principal for every request; construction
+/// validates token integrity, lifetime, revocation, identifiers and operation-specific policies.
+pub struct WritePrincipal {
     labels: StringMap,
     owner: String,
     producer: String,
@@ -276,6 +300,10 @@ fn policies(attributes: Option<&StringMap>, operation: &'static str) -> Result<b
                 ".expose" => {
                     expose = true;
                     false
+                }
+                // Accelerator policies affect persistence even though they have no leading dot.
+                "accel.nocache" | "accel.nopersist" => {
+                    return Err(AuthorizationError::UnsupportedPolicy(name.clone()).into());
                 }
                 _ if name.starts_with(".cap:") || !name.starts_with('.') => false,
                 _ => return Err(AuthorizationError::UnsupportedPolicy(name.clone()).into()),
@@ -350,43 +378,68 @@ impl ReadPrincipal {
 pub(crate) fn write_principal(
     stack: &Stack,
     token: &str,
-    operation: &'static str,
+    operation: WriteOperation,
 ) -> Result<Option<WritePrincipal>> {
-    let Some(resolver) = stack.datastore_token_resolver() else {
-        return Ok(None);
-    };
-    let record = resolver.write_token(token)?;
-    let expose = policies(record.attributes.as_ref(), operation)?;
-    if record.lookup == Some(true)
-        || record
-            .indices
-            .as_ref()
-            .is_some_and(|indices| !indices.is_empty())
-        || record.app_name.is_empty()
-    {
-        return Err(AuthorizationError::UnsupportedPolicy(
-            "lookup, indices or empty application".into(),
-        )
-        .into());
+    stack
+        .datastore_token_resolver()
+        .map(|resolver| WritePrincipal::authorize(resolver.as_ref(), token, operation))
+        .transpose()
+}
+
+impl fmt::Debug for WritePrincipal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Identifiers and token label values are private, including in diagnostic formatting.
+        formatter
+            .debug_struct("WritePrincipal")
+            .finish_non_exhaustive()
     }
-    let owner = uuid(&record.owner_id, "owner")?;
-    let producer = uuid(&record.producer_id, "producer")?;
-    if operation == "DELETE" && owner != producer {
-        return Err(AuthorizationError::DelegatedDelete.into());
-    }
-    let mut labels = record.labels.unwrap_or_else(IndexMap::new);
-    labels.retain(|name, _| !RESERVED.contains(&name.as_str()));
-    Ok(Some(WritePrincipal {
-        labels,
-        owner,
-        producer,
-        application: record.app_name,
-        expose,
-    }))
 }
 
 impl WritePrincipal {
-    pub(crate) fn stamp(&self, metadata: &mut Metadata) {
+    /// Authenticate a write token for an operation without inspecting input or contacting storage.
+    /// Unsupported policies fail closed; decoder and policy failures retain typed causes.
+    ///
+    /// # Errors
+    /// Invalid, expired, revoked or wrong-kind tokens, denied operations, unsupported policies,
+    /// malformed identifiers, or delegated deletion.
+    pub fn authorize(
+        resolver: &dyn DatastoreTokenResolver,
+        token: &str,
+        operation: WriteOperation,
+    ) -> Result<Self> {
+        let record = resolver.write_token(token)?;
+        let expose = policies(record.attributes.as_ref(), operation.name())?;
+        if record.lookup == Some(true)
+            || record
+                .indices
+                .as_ref()
+                .is_some_and(|indices| !indices.is_empty())
+            || record.app_name.is_empty()
+        {
+            return Err(AuthorizationError::UnsupportedPolicy(
+                "lookup, indices or empty application".into(),
+            )
+            .into());
+        }
+        let owner = uuid(&record.owner_id, "owner")?;
+        let producer = uuid(&record.producer_id, "producer")?;
+        if operation == WriteOperation::Delete && owner != producer {
+            return Err(AuthorizationError::DelegatedDelete.into());
+        }
+        let mut labels = record.labels.unwrap_or_else(IndexMap::new);
+        labels.retain(|name, _| !RESERVED.contains(&name.as_str()));
+        Ok(Self {
+            labels,
+            owner,
+            producer,
+            application: record.app_name,
+            expose,
+        })
+    }
+
+    /// Override caller labels with literal token labels, then force the validated identity.
+    /// This mutates only the metadata supplied by the caller, never a stored token record.
+    pub fn stamp(&self, metadata: &mut Metadata) {
         metadata.labels.extend(self.labels.clone());
         metadata.labels.insert(".owner".into(), self.owner.clone());
         metadata

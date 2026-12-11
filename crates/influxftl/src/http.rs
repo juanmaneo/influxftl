@@ -4,7 +4,8 @@
 //! stack it leaves as JSON (top first), like the endpoint of Warp 10 does; a script that fails
 //! gets a `500` with the line and the message in `X-Warp10-Error-Line` and
 //! `X-Warp10-Error-Message`. `/api/v0/find` returns metadata using configured Quasar read
-//! authorization (never the exec bearer). `GET /health` answers `200`.
+//! authorization (never the exec bearer). `POST /api/v0/update` ingests GTS text with configured
+//! Quasar write authorization. `GET /health` answers `200`.
 //!
 //! This is a deliberately small server (one request per connection, `Content-Length` bodies).
 //! `INFLUXFTL_HTTP_BEARER_TOKEN` optionally authenticates execution requests; this endpoint
@@ -29,6 +30,8 @@ use crate::host::valid_bearer_token;
 
 #[path = "data_api.rs"]
 mod data_api;
+#[path = "update_api.rs"]
+mod update_api;
 
 /// The largest head (request line and headers) of a request.
 const MAX_HEAD: usize = 64 * 1024;
@@ -147,6 +150,8 @@ enum ReadFailure {
     Io(#[from] io::Error),
     #[error(transparent)]
     Rejected(#[from] Rejection),
+    #[error("invalid gzip request body")]
+    Gzip(#[source] io::Error),
 }
 
 /// Read one line of the head, which has `budget` bytes left.
@@ -262,7 +267,7 @@ fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Requ
         MultiGzDecoder::new(request_body.as_slice())
             .take(MAX_BODY as u64 + 1)
             .read_to_end(&mut decoded)
-            .map_err(|_| Rejection::InvalidGzipBody)?;
+            .map_err(ReadFailure::Gzip)?;
         if decoded.len() > MAX_BODY {
             return Err(Rejection::BodyTooLarge.into());
         }
@@ -696,6 +701,13 @@ fn route(
             line_numbers_header,
         );
     }
+    if update_api::is_target(target_path) {
+        return Ok(update_api::response(
+            request,
+            datastore.as_deref(),
+            host_config,
+        ));
+    }
     if target_path == "/api/v0/find" {
         return Ok(data_api::response(
             request,
@@ -733,25 +745,44 @@ fn handle_configured(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> io::Result<()> {
-    let (request, find_head_only) = {
+    let (request, head_only, update_target) = {
         let mut reader = BufReader::new(&mut *connection);
         match read_request_line(&mut reader) {
             Ok(line) => {
-                let head_only =
-                    line.method == "HEAD" && path_without_query(&line.path) == "/api/v0/find";
-                (read_request(&mut reader, host_config, line), head_only)
+                let target = path_without_query(&line.path);
+                let is_update = update_api::is_target(target);
+                let suppress_body =
+                    line.method == "HEAD" && (target == "/api/v0/find" || is_update);
+                (
+                    read_request(&mut reader, host_config, line),
+                    suppress_body,
+                    is_update,
+                )
             }
-            Err(failure) => (Err(failure), false),
+            Err(failure) => (Err(failure), false, false),
         }
     };
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
-        Err(ReadFailure::Rejected(rejection)) => rejection_response(&rejection),
+        Err(ReadFailure::Rejected(rejection)) => {
+            if update_target {
+                update_api::rejection_response(&rejection)
+            } else {
+                rejection_response(&rejection)
+            }
+        }
+        Err(ReadFailure::Gzip(_)) => {
+            if update_target {
+                update_api::rejection_response(&Rejection::InvalidGzipBody)
+            } else {
+                rejection_response(&Rejection::InvalidGzipBody)
+            }
+        }
         Ok(IncomingRequest::Options) => options_response(),
         Ok(IncomingRequest::Routed(request)) => route(&request, datastore, host_config)
             .unwrap_or_else(|rejection| rejection_response(&rejection)),
     };
-    if find_head_only {
+    if head_only {
         response.write_head_to(connection)?;
         connection.flush()
     } else {

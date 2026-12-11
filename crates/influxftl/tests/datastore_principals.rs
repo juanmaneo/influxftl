@@ -15,7 +15,9 @@ use influxftl::host::{CAPADD_TOKENS_VARIABLE, CONFIG_VARIABLE};
 use influxftl::influx::transport::{Row, Transport};
 use influxftl::influx::{InfluxDatastore, InfluxError};
 use warpscript::datastore::{Datastore, MemoryDatastore, Selector};
-use warpscript::datastore_auth::AuthorizationError;
+use warpscript::datastore_auth::{
+    AuthorizationError, DatastoreTokenResolver, WriteOperation, WritePrincipal,
+};
 use warpscript::encoding::hex_encode;
 use warpscript::gts::{GeoTimeSerie, Metadata};
 use warpscript::quasar::{QuasarCodec, QuasarError, ReadToken, WriteToken};
@@ -273,7 +275,14 @@ fn unsupported_policy_and_operation_denials_fail_closed() -> TestResult {
     let codec = QuasarCodec::new(&[0; 16], &[1; 16])?;
     let store = Arc::new(MemoryDatastore::new());
     for attribute in [
-        ".nofind", ".nofetch", ".scope", ".start", ".count", ".unknown",
+        ".nofind",
+        ".nofetch",
+        ".scope",
+        ".start",
+        ".count",
+        ".unknown",
+        "accel.nocache",
+        "accel.nopersist",
     ] {
         let mut restricted_read = reader();
         restricted_read.attributes =
@@ -977,6 +986,8 @@ fn denial_flags_are_operation_specific_and_unsupported_policies_never_grant_acce
         ".ignoor",
         ".fdbtp",
         ".future-policy",
+        "accel.nocache",
+        "accel.nopersist",
     ] {
         let mut unsupported_write = writer(3, "app");
         unsupported_write.attributes =
@@ -987,7 +998,7 @@ fn denial_flags_are_operation_specific_and_unsupported_policies_never_grant_acce
             Some(store.clone()),
             &configured,
         )
-        .expect_err("unsupported dot policy must not be silently ignored");
+        .expect_err("unsupported policy must not be silently ignored");
         assert!(
             matches!(
                 authorization(&failure),
@@ -996,6 +1007,35 @@ fn denial_flags_are_operation_specific_and_unsupported_policies_never_grant_acce
             "unsupported policy must remain typed"
         );
     }
+    Ok(())
+}
+
+struct CodecResolver(QuasarCodec);
+
+impl DatastoreTokenResolver for CodecResolver {
+    fn read_token(&self, token: &str) -> warpscript::Result<ReadToken> {
+        self.0
+            .decode_read(token)
+            .map_err(|source| AuthorizationError::InvalidToken(source.into()).into())
+    }
+
+    fn write_token(&self, token: &str) -> warpscript::Result<WriteToken> {
+        self.0
+            .decode_write(token)
+            .map_err(|source| AuthorizationError::InvalidToken(source.into()).into())
+    }
+}
+
+#[test]
+fn public_write_principal_diagnostics_never_reveal_token_identity_or_labels() -> TestResult {
+    let resolver = CodecResolver(QuasarCodec::new(&[0; 16], &[1; 16])?);
+    let token = resolver.0.encode_write(&writer(3, "private-application"))?;
+    let principal = WritePrincipal::authorize(&resolver, &token, WriteOperation::Update)?;
+    assert_eq!(
+        format!("{principal:?}"),
+        "WritePrincipal { .. }",
+        "public diagnostics must redact identity and token labels"
+    );
     Ok(())
 }
 
