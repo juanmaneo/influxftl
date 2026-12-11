@@ -71,8 +71,6 @@ pub(super) enum MetaError {
     AttributesSize,
     #[error("Metadata attribute hides a label.")]
     AttributeCollision,
-    #[error("Empty-valued attributes are unsupported.")]
-    EmptyAttribute,
     #[error("Metadata record budget exceeded.")]
     RecordBudget,
     #[error("Metadata line budget exceeded.")]
@@ -253,11 +251,6 @@ fn validate_metadata(metadata: &Metadata) -> Result<(), MetaError> {
             || metadata.labels.contains_key(name)
     }) {
         return Err(MetaError::AttributeCollision);
-    }
-    // Both production datastores remove empty values on full replacement. Refuse rather than
-    // misrepresent a reference full-replacement empty string as an attribute deletion.
-    if metadata.attributes.values().any(String::is_empty) {
-        return Err(MetaError::EmptyAttribute);
     }
     Ok(())
 }

@@ -463,7 +463,9 @@ cpu{host=web1}{unit=percent,description=CPU%20load}
 cpu{host=web2}{}
 ```
 
-Each record **replaces** that exact series' attributes; `{}` clears them. Class names,
+Each record **replaces** that exact series' attributes; `note=` stores an empty string and
+`{}` clears the entire map. Script `METADIFF` instead removes explicitly named empty-valued
+attributes, leaving untouched stored empty strings intact. Class names,
 label/attribute names and values use percent encoding, with literal `+` preserved. Duplicate
 entries use the last value. The shared parser retains the reference's `a=b=c` → `a=b` quirk.
 Empty lines and lines beginning with `#` are skipped; CR, LF and CRLF separate records.
@@ -494,9 +496,8 @@ ignored, including `token` and `attributes`; only headers select credentials and
 **Explicit refusals:** exact `X-Warp10-Attributes: delta` returns `400` before input or storage,
 even with `ingress.attributes.allowdelta=true`. Patch-only limits cannot bound merged state,
 repeated snapshot expansion or concurrent read/modify/write operations. Other values retain
-replacement mode, matching the reference. Empty-valued attributes are refused rather than
-silently converted to deletions; use `{}` to clear the entire map. The OPTIONS response does
-not advertise the unsupported attributes header.
+replacement mode, matching the reference. The OPTIONS response does not advertise the
+unsupported attributes header.
 
 Configured plugins, activity indexing, metadata-size overrides, header aliases, disabled-meta,
 accelerator, Datalog and tenant-prefix policies are refused, including explicit false/empty
@@ -512,8 +513,10 @@ reference directory's existing-series behavior. Concurrent metadata writes can s
 `crates/influxftl/tests/http_meta.rs` exercises public TCP and in-memory server APIs with real
 Quasar tokens, Memory, refusing backends and the production Influx HTTP transport. It checks
 identity isolation, replacement/clear order, encoding, gzip, authentication before input,
-framing, budgets and private failures. These are source-verified contracts and wire-level
-backend checks, not live Warp 10 endpoint comparisons or persisted-Core validation.
+framing, budgets and private failures. The optional `influxdb3` integration target also checks
+HTTP META → FIND/FETCH on live Core: empty strings survive replacements, `{}` clears them,
+stamped identity is retained and datapoints stay unchanged. These are not live Warp 10
+endpoint comparisons or persisted-Core validation.
 
 ## InfluxDB 3
 
@@ -550,7 +553,8 @@ of a series is its current attributes; each row of a series is written after the
 datapoint, `keepempty` gives it). Metadata writes read at most one latest row per exact class and
 canonical label map, once per identity per batch, using `ORDER BY time DESC LIMIT 1`. They do not
 load another series' history. Repeated identities in a batch update the same state in input order;
-`METADIFF` merges against that state. Concurrent requests still have no atomic compare-and-swap,
+`METADIFF` merges against that state, removing explicitly empty patch entries. Full replacements
+preserve supplied empty strings, while an empty replacement map clears attributes. Concurrent requests still have no atomic compare-and-swap,
 and the latest stored snapshot itself can be large; this is not a general backend memory bound.
 
 Refused, with the reason in the error: a label named `time`, `value_type`, `value_l`, `value_d`,

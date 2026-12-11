@@ -563,6 +563,63 @@ fn live_http_metadata_stamps_identity_and_replaces_only_explicit_attributes() ->
 }
 
 #[test]
+fn live_http_meta_preserves_empty_strings_and_clears_without_changing_points() -> TestResult {
+    let Some(fixture) = LiveHttp::connected("meta_empty")? else {
+        return Ok(());
+    };
+    let write_token = fixture
+        .codec
+        .encode_write(&write_identity(3, 4, "app", "north"))?;
+    let read_token = fixture
+        .codec
+        .encode_read(&read_identity(3, 4, "app", "north"))?;
+    fixture.update(
+        &write_token,
+        &format!(
+            "{}// {}{{host=a}}{{old=remove}} 7",
+            fixture.tick, fixture.class
+        ),
+    )?;
+    for (attributes, expected) in [
+        ("empty=,unit=C", json!({"empty": "", "unit": "C"})),
+        ("only-empty=", json!({"only-empty": ""})),
+        ("", json!({})),
+    ] {
+        let response = fixture.exchange(
+            "POST",
+            "/api/v0/meta",
+            Some(&write_token),
+            &format!(
+                "{}{{host=a,tenant=south,.owner=forged}}{{{attributes}}}",
+                fixture.class
+            ),
+        )?;
+        assert_http_status(&response, "200 OK");
+        assert_eq!(http_body(&response)?, "", "META success has no entity");
+        let found = fixture.find(&read_token, "")?;
+        assert_eq!(found.as_array().map(Vec::len), Some(1));
+        assert_eq!(found[0]["a"], expected, "META replacement {attributes:?}");
+        assert_eq!(
+            found[0]["l"],
+            json!({"host": "a", "tenant": "north", ".app": "app"}),
+            "META retains the authenticated identity instead of forged labels"
+        );
+        let fetch = fixture.fetch_script(&read_token, "", None);
+        assert_eq!(
+            fixture.exec(&format!("{fetch} 0 GET VALUES"))?,
+            json!([[7]]),
+            "metadata replacement must not rewrite datapoints"
+        );
+        assert_eq!(
+            fixture.exec(&format!("{fetch} 0 GET ATTRIBUTES"))?,
+            json!([expected]),
+            "FETCH and FIND must agree on stored empty values and clearing"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn live_http_read_tokens_independently_restrict_owner_producer_app_and_labels() -> TestResult {
     let Some(fixture) = LiveHttp::connected("identities")? else {
         return Ok(());

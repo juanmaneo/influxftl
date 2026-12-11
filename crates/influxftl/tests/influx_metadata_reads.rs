@@ -334,10 +334,124 @@ fn repeated_replacements_discard_the_previous_batch_attributes_without_rereading
         state.writes,
         [[
             line(&first, &json!({"first":"one"}), 2_001),
-            line(&second, &json!({"second":"two"}), 2_002),
+            line(&second, &json!({"absent":"", "second":"two"}), 2_002),
         ]
         .join("\n")]
     );
+}
+
+#[test]
+fn replacements_preserve_empty_values_and_an_empty_map_still_clears() {
+    for has_metadata in [false, true] {
+        let simulator = Simulator::new(has_metadata);
+        let first = metadata("cpu", "north", &[("empty", "")]);
+        let second = metadata("cpu", "north", &[("changed", ""), ("unit", "C")]);
+        let cleared = metadata("cpu", "north", &[]);
+        simulator.seed(
+            &first,
+            vec![snapshot(&first, &json!({"old":"discard"}), false, 2_000)],
+        );
+
+        simulator
+            .store()
+            .update_metadata(&[first.clone(), second.clone(), cleared.clone()], false)
+            .expect("replacement must preserve empty strings for new and existing identities");
+
+        let start = if has_metadata { 2_001 } else { 1_000 };
+        let state = simulator.state();
+        assert_eq!(state.queries.len(), 1 + usize::from(has_metadata));
+        assert_eq!(
+            state.writes,
+            [[
+                line(&first, &json!({"empty":""}), start),
+                line(&second, &json!({"changed":"", "unit":"C"}), start + 1),
+                line(&cleared, &json!({}), start + 2),
+            ]
+            .join("\n")],
+            "each replacement must serialize its supplied map, including empty values and full clear"
+        );
+    }
+}
+
+#[test]
+fn deltas_preserve_untouched_empty_values_and_remove_only_named_empty_entries() {
+    let simulator = Simulator::new(true);
+    let patch = metadata(
+        "cpu",
+        "north",
+        &[
+            ("remove", ""),
+            ("remove-empty", ""),
+            ("absent", ""),
+            ("added", "new"),
+        ],
+    );
+    let unchanged = metadata("cpu", "north", &[]);
+    let last = metadata("cpu", "north", &[("keep-empty", "")]);
+    simulator.seed(
+        &patch,
+        vec![snapshot(
+            &patch,
+            &json!({"keep-empty":"", "remove-empty":"", "remove":"old", "keep":"value"}),
+            false,
+            2_000,
+        )],
+    );
+
+    simulator
+        .store()
+        .update_metadata(&[patch.clone(), unchanged.clone(), last.clone()], true)
+        .expect("deltas must merge without discarding untouched empty strings");
+
+    let state = simulator.state();
+    assert_eq!(
+        state.queries.len(),
+        2,
+        "one latest read for repeated identity"
+    );
+    assert_eq!(
+        state.writes,
+        [[
+            line(
+                &patch,
+                &json!({"added":"new", "keep":"value", "keep-empty":""}),
+                2_001
+            ),
+            line(
+                &unchanged,
+                &json!({"added":"new", "keep":"value", "keep-empty":""}),
+                2_002
+            ),
+            line(&last, &json!({"added":"new", "keep":"value"}), 2_003),
+        ]
+        .join("\n")],
+        "empty deltas preserve state, but explicitly named empty values remove their keys"
+    );
+}
+
+#[test]
+fn new_delta_identities_do_not_store_empty_values() {
+    for has_metadata in [false, true] {
+        let simulator = Simulator::new(has_metadata);
+        let first = metadata("cpu", "north", &[("absent", ""), ("unit", "C")]);
+        let cleared = metadata("cpu", "north", &[("unit", "")]);
+        simulator.seed(&first, Vec::new());
+
+        simulator
+            .store()
+            .update_metadata(&[first.clone(), cleared.clone()], true)
+            .expect("a delta on a missing identity must remove, not store, empty values");
+
+        assert_eq!(
+            simulator.state().writes,
+            [[
+                line(&first, &json!({"unit":"C"}), 1_000),
+                line(&cleared, &json!({}), 1_001),
+            ]
+            .join("\n")],
+            "new identities share the same delta removal semantics as existing identities"
+        );
+    }
 }
 
 #[test]

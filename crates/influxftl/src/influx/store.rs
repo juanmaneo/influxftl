@@ -638,7 +638,7 @@ impl InfluxDatastore {
                 state.values.clear();
             }
             for (name, value) in &meta.attributes {
-                if value.is_empty() {
+                if delta && value.is_empty() {
                     state.values.shift_remove(name);
                 } else {
                     state.values.insert(name.clone(), value.clone());

@@ -381,18 +381,42 @@ fn invalid_delta_configuration_is_refused_and_other_header_values_replace() -> T
 }
 
 #[test]
-fn full_empty_values_fail_instead_of_silently_changing_their_meaning() -> TestResult {
+fn full_replacement_preserves_empty_values_instead_of_deleting_them() -> TestResult {
     let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
-    assert_status(&meta(&store, "cpu{}{a=old}")?, "200 OK");
+    assert_status(&meta(&store, "cpu{}{a=old,omitted=old}")?, "200 OK");
     assert_status(
-        &meta(&store, "other{}{a=first}\ncpu{}{a=}")?,
-        "400 Bad Request",
+        &meta(&store, "other{}{empty=}\ncpu{}{a=,added=,unit=C}")?,
+        "200 OK",
     );
     let found = store.find(&selectors())?;
-    assert_eq!(found.len(), 1, "the valid prefix must not commit");
+    assert_eq!(found.len(), 2, "both full replacements must commit");
+    assert_eq!(found[0].name.as_deref(), Some("cpu"));
     assert_eq!(
-        found[0].attributes.get("a").map(String::as_str),
-        Some("old")
+        found[0].attributes,
+        [
+            ("a".to_owned(), String::new()),
+            ("added".to_owned(), String::new()),
+            ("unit".to_owned(), "C".to_owned())
+        ]
+        .into(),
+        "replacement must retain supplied empty strings and discard omitted attributes"
+    );
+    assert_eq!(found[1].name.as_deref(), Some("other"));
+    assert_eq!(
+        found[1].attributes.get("empty").map(String::as_str),
+        Some(""),
+        "a new identity may have an empty-only attribute map"
+    );
+    assert_status(&meta(&store, "cpu{}{}")?, "200 OK");
+    let cleared = store.find(&selectors())?;
+    assert_eq!(cleared.len(), 2, "full clear must retain both identities");
+    assert!(
+        cleared[0].attributes.is_empty(),
+        "{{}} must still clear all attributes"
+    );
+    assert_eq!(
+        cleared[1], found[1],
+        "another identity must remain unchanged"
     );
     Ok(())
 }
@@ -421,7 +445,7 @@ fn malformed_metadata_never_commits_a_valid_prefix_or_leaks_input() -> TestResul
     ];
     for line in malformed {
         let store: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
-        let response = meta(&store, &format!("valid{{}}{{a=1}}\n{line}"))?;
+        let response = meta(&store, &format!("valid{{}}{{a=1,empty=}}\n{line}"))?;
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
             "malformed candidate must fail independently: {line:?}; {response}"
@@ -916,7 +940,7 @@ fn metadata_reaches_production_influx_transport_with_stamped_identity_and_ordere
                 Ok(requests)
             });
             let host = configured(&[])?;
-            let text = "cpu{tenant=forged}{a=1,b=2}\ncpu{}{c=3}";
+            let text = "cpu{tenant=forged}{a=1,b=2,empty=}\ncpu{}{a=,c=3}\ncpu{}{}";
             let response_result = exchange(
                 &host,
                 Some(&store),
@@ -945,7 +969,7 @@ fn metadata_reaches_production_influx_transport_with_stamped_identity_and_ordere
             );
             assert!(requests[1].starts_with("POST /api/v3/write_lp?db=meta-fixture&precision=nanosecond&accept_partial=false HTTP/1.1\r\n"), "production writes must refuse partial acceptance");
             let lines = body(&requests[1])?.lines().collect::<Vec<_>>();
-            assert_eq!(lines.len(), 2, "records reach the backend in input order");
+            assert_eq!(lines.len(), 3, "records reach the backend in input order");
             for line in &lines {
                 assert!(
                     line.starts_with("_influxftl_series,"),
@@ -965,14 +989,19 @@ fn metadata_reaches_production_influx_transport_with_stamped_identity_and_ordere
                 );
             }
             assert!(
-                lines[0].contains(r#"attributes="{\"a\":\"1\",\"b\":\"2\"}""#),
+                lines[0].contains(r#"attributes="{\"a\":\"1\",\"b\":\"2\",\"empty\":\"\"}""#),
                 "initial attributes were lost: {}",
                 lines[0]
             );
             assert!(
-                lines[1].contains(r#"attributes="{\"c\":\"3\"}""#),
+                lines[1].contains(r#"attributes="{\"a\":\"\",\"c\":\"3\"}""#),
                 "full replacement state was not preserved: {}",
                 lines[1]
+            );
+            assert!(
+                lines[2].contains(r#"attributes="{}""#),
+                "full clear must serialize an empty map: {}",
+                lines[2]
             );
             Ok(())
         })?;

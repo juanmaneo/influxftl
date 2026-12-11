@@ -126,9 +126,10 @@ pub trait Datastore: std::fmt::Debug + Send + Sync {
     /// A series without a class name, or a datastore that fails.
     fn update(&self, series: &[GeoTimeSerie]) -> Result<()>;
 
-    /// Set the attributes of series, which are created when they do not exist: they replace
-    /// the attributes the series had, or (`delta`) are changes to them, an empty value
-    /// removing an attribute.
+    /// Set the attributes of series, which are created when they do not exist.
+    /// With `delta = false`, replace the entire attribute map, preserving empty string values;
+    /// an empty map clears all attributes. With `delta = true`, change only the supplied
+    /// attributes: an empty value removes that named attribute, and an empty map changes nothing.
     ///
     /// # Errors
     ///
@@ -492,7 +493,7 @@ impl MemoryDatastore {
                 attributes.clear();
             }
             for (name, value) in &meta.attributes {
-                if value.is_empty() {
+                if delta && value.is_empty() {
                     attributes.shift_remove(name);
                 } else {
                     attributes.insert(name.clone(), value.clone());
