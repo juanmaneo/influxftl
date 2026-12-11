@@ -199,6 +199,16 @@ Run `cargo xtask dev-check` before calling work done. No git hook runs it.
 - The Kani proofs cover Java-compatible arithmetic, number detection, the OPB64 alphabet and `java.util.Random`.
 - `deny.toml` allows only licenses compatible with Apache-2.0, denies yanked crates and known advisories, and accepts crates.io as the only registry. `rstar` is patched from a local copy in `vendor/rstar/`. Accepted advisories are listed, with reasons, in `deny.toml`.
 
+Live compatibility checks (separate from the gate):
+
+```sh
+cargo build --locked -p influxftl --bin influxftl
+python3 -B xtask/warp10_compatibility.py --oracle-url http://127.0.0.1:18080
+INFLUXFTL_TEST_INFLUXDB3_URL=http://127.0.0.1:18181 cargo test -p influxftl --test influxdb3 -- --test-threads=1
+```
+
+The oracle check requires Warp 10 3.5.0 and compares 34 interpreter programs; it does not certify data endpoints. The Core tests write disposable fixtures to `influxftl_it`. Oracle setup and provenance: [docs/WARP10_COMPATIBILITY.md](docs/WARP10_COMPATIBILITY.md).
+
 `dev-check` takes several minutes. Run it detached, so that closing the editor does not kill it:
 
 ```sh
