@@ -62,6 +62,8 @@ curl --data-binary "40 2 +" http://127.0.0.1:8080/api/v0/exec    # [42]
 
 `POST /api/v0/exec` answers `200` with the stack as JSON, top first, and the `X-Warp10-Elapsed` and `X-Warp10-Ops` headers. A failing script answers `500` with `X-Warp10-Error-Line` and `X-Warp10-Error-Message`, as in Warp 10. A path parameter `/api/v0/exec/<symbol>=<url-encoded script>` stores the script's single result in `<symbol>` before the body runs. Each accepted HTTP connection has a 30-second read and write inactivity timeout; a stalled client is disconnected, while active transfers may continue beyond 30 seconds.
 
+`/api/v0/find` authenticates the read token before validating selectors. A nonpositive effective result count (`gcount` overriding `limit`) skips selector parsing and directory access after authentication. Text preserves the original label block even when only hidden identities remain; HEAD suppresses response bodies even for early decoding/framing failures. [The metadata API contract](docs/DATASTORE.md#http-apiv0find) lists supported parameters and remaining refusals.
+
 Other commands: `functions` (registered functions), `help`, `version`.
 
 **InfluxDB 3 Core.** The database is created by the first write.

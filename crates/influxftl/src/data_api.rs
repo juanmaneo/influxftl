@@ -5,15 +5,16 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use indexmap::IndexMap;
-use warpscript::datastore::Datastore;
-use warpscript::datastore_auth::AuthorizationError;
+use warpscript::datastore::{Datastore, Selector};
+use warpscript::datastore_auth::{AuthorizationError, ReadOperation, ReadPrincipal};
 use warpscript::encoder::GtsEncoder;
+use warpscript::error::datastore::DatastoreError;
 use warpscript::format::url_encode;
 use warpscript::gts::Metadata;
-use warpscript::{Stack, Value, functions, snapshot};
+use warpscript::selector::parse_selector;
+use warpscript::{Stack, Value, snapshot};
 
 use super::{Rejection, Request, Response, decode_url_component};
 use crate::HostConfig;
@@ -42,8 +43,7 @@ enum FindError {
     Selector(#[source] warpscript::Error),
     #[error("find failed")]
     Find(#[source] warpscript::Error),
-    #[error("invalid metadata result from FIND")]
-    Result,
+
     #[error("could not encode find response")]
     Snapshot(#[source] warpscript::Error),
 }
@@ -58,9 +58,7 @@ impl FindError {
                 // No token text, policy names, regex details or backend context crosses HTTP.
                 (403, "Forbidden", "Missing or invalid token.".to_owned())
             }
-            Self::Find(_) | Self::Result | Self::Snapshot(_) => {
-                (500, "Internal Server Error", self.to_string())
-            }
+            Self::Find(_) | Self::Snapshot(_) => (500, "Internal Server Error", self.to_string()),
             _ => (400, "Bad Request", self.to_string()),
         };
         Response::text(status, reason, &message)
@@ -77,7 +75,7 @@ enum Format {
 
 struct FindParameters<'a> {
     token: &'a str,
-    selectors: &'a str,
+    selectors: Option<&'a str>,
     skip: i64,
     count: i64,
     format: Format,
@@ -169,10 +167,7 @@ impl<'a> FindParameters<'a> {
         }) {
             return Err(FindError::Unsupported("X-Warp10-Find-Attr-*"));
         }
-        let selectors = parameters
-            .get("selector")
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(FindError::Parameter("selector"))?;
+        let selectors = parameters.get("selector").map(String::as_str);
         let format = match parameters.get("format").map(String::as_str) {
             None | Some("text") => Format::Text,
             Some("json") => Format::Json,
@@ -193,15 +188,25 @@ impl<'a> FindParameters<'a> {
     }
 }
 
-fn find_selector(stack: &mut Stack, token: &str, selector: &str) -> Result<Value, FindError> {
-    // Inputs are values, never executable source. Only registered production functions run.
-    stack.push(selector);
-    functions::call(stack, "PARSESELECTOR").map_err(FindError::Selector)?;
-    let labels = stack.pop().map_err(FindError::Find)?;
-    let class = stack.pop().map_err(FindError::Find)?;
-    stack.push(Value::list(vec![Value::from(token), class, labels]));
-    functions::call(stack, "FIND").map_err(FindError::Find)?;
-    stack.pop().map_err(FindError::Find)
+fn find_selector(
+    principal: &ReadPrincipal,
+    datastore: Option<&dyn Datastore>,
+    selector: &str,
+) -> Result<Vec<Metadata>, FindError> {
+    let (class, labels) = parse_selector(selector)
+        .ok_or(FindError::Parameter("selector"))?
+        .map_err(FindError::Selector)?;
+    let connected = datastore.ok_or_else(|| {
+        FindError::Find(
+            DatastoreError::NotConnected {
+                function: "FIND".to_owned(),
+            }
+            .into(),
+        )
+    })?;
+    principal
+        .find(connected, &mut [Selector { class, labels }])
+        .map_err(FindError::Find)
 }
 
 fn labels_text(output: &mut String, entries: &IndexMap<String, String>, sort: bool) {
@@ -232,15 +237,18 @@ fn json_entries(entries: IndexMap<String, String>) -> serde_json::Value {
 
 fn render(
     output: &mut String,
-    metadata: Metadata,
+    mut metadata: Metadata,
+    principal: &ReadPrincipal,
     parameters: &FindParameters<'_>,
     first: bool,
 ) -> Result<(), FindError> {
+    let has_label_block = !metadata.labels.is_empty();
+    principal.redact_metadata(&mut metadata);
     let name = metadata.name.as_deref().unwrap_or("");
     match parameters.format {
         Format::Text => {
             output.push_str(&url_encode(name));
-            if !metadata.labels.is_empty() {
+            if has_label_block {
                 labels_text(output, &metadata.labels, parameters.sort_metadata);
             }
             if parameters.show_attributes {
@@ -288,30 +296,34 @@ fn render(
 
 fn find(
     request: &Request,
-    datastore: Option<Arc<dyn Datastore>>,
+    datastore: Option<&dyn Datastore>,
     host: &HostConfig,
 ) -> Result<Response, FindError> {
     let values = parameters(request)?;
     let mut options = FindParameters::parse(request, &values)?;
     let mut stack = Stack::new();
     host.install(&mut stack);
-    if stack.datastore_token_resolver().is_none() {
-        // Unlike the legacy script API, a new public data endpoint must not ignore tokens.
-        return Err(FindError::Unconfigured);
+    let resolver = stack
+        .datastore_token_resolver()
+        .ok_or(FindError::Unconfigured)?;
+    // Authorization must precede selector inspection, including requests with no results.
+    let principal = ReadPrincipal::authorize(resolver.as_ref(), options.token, ReadOperation::Find)
+        .map_err(FindError::Find)?;
+    let selectors = options.selectors.ok_or(FindError::Parameter("selector"))?;
+    if options.count > 0 && selectors.trim().is_empty() {
+        return Err(FindError::Parameter("selector"));
     }
-    stack.set_datastore(datastore);
     let mut output = String::new();
     if matches!(options.format, Format::Json) {
         output.push_str("[\n");
     }
     let mut first = true;
-    for selector in options.selectors.split_ascii_whitespace() {
-        // FIND also authenticates empty pages: gcount=0 must never bypass token policies.
-        let found = find_selector(&mut stack, options.token, selector)?;
-        let Value::List(series) = found else {
-            return Err(FindError::Result);
-        };
-        for item in series.borrow().iter() {
+    for selector in selectors.split_ascii_whitespace() {
+        if options.count <= 0 {
+            break;
+        }
+        let found = find_selector(&principal, datastore, selector)?;
+        for metadata in found {
             if options.count <= 0 {
                 break;
             }
@@ -319,10 +331,7 @@ fn find(
                 options.skip -= 1;
                 continue;
             }
-            let Value::Gts(gts) = item else {
-                return Err(FindError::Result);
-            };
-            render(&mut output, gts.borrow().metadata.clone(), &options, first)?;
+            render(&mut output, metadata, &principal, &options, first)?;
             first = false;
             options.count -= 1;
         }
@@ -346,7 +355,7 @@ fn find(
 /// Serve an authenticated metadata request, redacting typed failures at the HTTP boundary.
 pub(super) fn response(
     request: &Request,
-    datastore: Option<Arc<dyn Datastore>>,
+    datastore: Option<&dyn Datastore>,
     host: &HostConfig,
 ) -> Response {
     let mut response = find(request, datastore, host).unwrap_or_else(|source| source.response());

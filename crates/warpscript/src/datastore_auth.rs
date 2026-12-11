@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::datastore::Selector;
-use crate::gts::Metadata;
+use crate::datastore::{Datastore, FetchRequest, Selector};
+use crate::gts::{GeoTimeSerie, Metadata};
 use crate::quasar::{QuasarError, ReadToken, StringMap, WriteToken};
 use crate::selector::Selector as ValueSelector;
 use crate::{Result, Stack};
@@ -134,7 +134,7 @@ impl LabelScope {
         Ok(true)
     }
 
-    pub(crate) fn constrain_read_selectors(&self, selectors: &mut [Selector]) {
+    fn constrain_read_selectors(&self, selectors: &mut [Selector]) {
         for selector in selectors.iter_mut() {
             // Read tokens override even unrestricted identity dimensions, as in
             // Tokens.labelSelectorsFromReadToken. DELETE retains caller producer filters.
@@ -155,9 +155,89 @@ impl LabelScope {
     }
 }
 
-pub(crate) struct ReadPrincipal {
-    pub(crate) scope: LabelScope,
-    pub(crate) expose: bool,
+/// A read operation whose token policies must be validated before accessing storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadOperation {
+    /// Directory metadata lookup, including FIND aliases.
+    Find,
+    /// Datapoint lookup, including typed and encoder FETCH variants.
+    Fetch,
+}
+
+impl ReadOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Find => "FIND",
+            Self::Fetch => "FETCH",
+        }
+    }
+}
+
+/// An authenticated, operation-bound read grant. Construction validates all supported token
+/// policies; scoped reads retain original metadata so callers can choose their output encoding.
+/// Create a fresh grant for each request: validation occurs at authorization, not on each read.
+/// Redact metadata with [`Self::redact_metadata`] before exposing it to untrusted callers.
+pub struct ReadPrincipal {
+    scope: LabelScope,
+    expose: bool,
+    operation: ReadOperation,
+}
+
+impl fmt::Debug for ReadPrincipal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Token label constraints can contain private names and regular expressions.
+        formatter
+            .debug_struct("ReadPrincipal")
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadPrincipal {
+    /// Read metadata under this principal, applying token constraints before directory selection.
+    /// Caller identity constraints and constraints overridden by the token are removed in place.
+    /// Returned metadata is unredacted and belongs to the caller, not the backend.
+    ///
+    /// # Errors
+    /// A grant for a different operation, unsupported scoped storage, or a selection/backend error.
+    pub fn find(
+        &self,
+        datastore: &dyn Datastore,
+        selectors: &mut [Selector],
+    ) -> Result<Vec<Metadata>> {
+        self.require_operation(ReadOperation::Find)?;
+        self.scope.constrain_read_selectors(selectors);
+        datastore.find_scoped(selectors, &self.scope)
+    }
+
+    /// Read datapoints under this principal, applying token constraints before pagination and reads.
+    /// Caller selectors are constrained in place; returned series have unredacted metadata.
+    ///
+    /// # Errors
+    /// A grant for a different operation, unsupported scoped storage, or a selection/backend error.
+    pub fn fetch(
+        &self,
+        datastore: &dyn Datastore,
+        request: &mut FetchRequest,
+    ) -> Result<Vec<GeoTimeSerie>> {
+        self.require_operation(ReadOperation::Fetch)?;
+        self.scope.constrain_read_selectors(&mut request.selectors);
+        datastore.fetch_scoped(request, &self.scope)
+    }
+
+    /// Hide owner/producer identities on an owned output unless the token carries `.expose`.
+    /// Callers needing the original label-block presence must record it before this operation.
+    pub fn redact_metadata(&self, metadata: &mut Metadata) {
+        hide_identity(metadata, self.expose);
+    }
+
+    fn require_operation(&self, expected: ReadOperation) -> Result<()> {
+        if self.operation != expected {
+            return Err(AuthorizationError::Forbidden(expected.name()).into());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct WritePrincipal {
@@ -208,54 +288,63 @@ fn policies(attributes: Option<&StringMap>, operation: &'static str) -> Result<b
     Ok(expose)
 }
 
-pub(crate) fn read_principal(
-    resolver: &dyn DatastoreTokenResolver,
-    token: &str,
-    operation: &'static str,
-) -> Result<ReadPrincipal> {
-    let record = resolver.read_token(token)?;
-    let expose = policies(record.attributes.as_ref(), operation)?;
-    for (unsupported, selected) in [
-        ("lookup", record.lookup == Some(true)),
-        ("groovy", record.groovy == Some(true)),
-        ("maxFetchSize", record.max_fetch_size.is_some()),
-        ("dataviz", record.dataviz == Some(true)),
-        (
-            "hooks",
-            record.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()),
-        ),
-    ] {
-        if selected {
-            return Err(AuthorizationError::UnsupportedPolicy(unsupported.into()).into());
+impl ReadPrincipal {
+    /// Authenticate a read token and validate its policies, identifiers and label selectors for
+    /// one operation, without inspecting caller selectors or contacting a datastore.
+    ///
+    /// # Errors
+    /// Invalid/expired/revoked/wrong-kind tokens, denied operations, unsupported policies,
+    /// malformed identifiers or invalid token selectors. Decoder causes remain typed.
+    pub fn authorize(
+        resolver: &dyn DatastoreTokenResolver,
+        token: &str,
+        operation: ReadOperation,
+    ) -> Result<Self> {
+        let record = resolver.read_token(token)?;
+        let expose = policies(record.attributes.as_ref(), operation.name())?;
+        for (unsupported, selected) in [
+            ("lookup", record.lookup == Some(true)),
+            ("groovy", record.groovy == Some(true)),
+            ("maxFetchSize", record.max_fetch_size.is_some()),
+            ("dataviz", record.dataviz == Some(true)),
+            (
+                "hooks",
+                record.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()),
+            ),
+        ] {
+            if selected {
+                return Err(AuthorizationError::UnsupportedPolicy(unsupported.into()).into());
+            }
         }
-    }
-    let mut constraints = IndexMap::new();
-    for (name, text) in record.labels.into_iter().flatten() {
-        if !RESERVED.contains(&name.as_str()) {
-            ValueSelector::parse(&text)
-                .map_err(|source| AuthorizationError::InvalidSelector(Box::new(source)))?;
-            constraints.insert(name, Constraint::Selector(text));
+        let mut constraints = IndexMap::new();
+        for (name, text) in record.labels.into_iter().flatten() {
+            if !RESERVED.contains(&name.as_str()) {
+                ValueSelector::parse(&text)
+                    .map_err(|source| AuthorizationError::InvalidSelector(Box::new(source)))?;
+                constraints.insert(name, Constraint::Selector(text));
+            }
         }
-    }
-    for (name, identifiers, field) in [
-        (".owner", &record.owners, "owner"),
-        (".producer", &record.producers, "producer"),
-    ] {
-        if !identifiers.is_empty() {
-            let values = identifiers
-                .iter()
-                .map(|bytes| uuid(bytes, field))
-                .collect::<Result<Vec<_>>>()?;
-            constraints.insert(name.into(), Constraint::Values(values));
+        for (name, identifiers, field) in [
+            (".owner", &record.owners, "owner"),
+            (".producer", &record.producers, "producer"),
+        ] {
+            if !identifiers.is_empty() {
+                let values = identifiers
+                    .iter()
+                    .map(|bytes| uuid(bytes, field))
+                    .collect::<Result<Vec<_>>>()?;
+                constraints.insert(name.into(), Constraint::Values(values));
+            }
         }
+        if !record.apps.is_empty() {
+            constraints.insert(".app".into(), Constraint::Values(record.apps));
+        }
+        Ok(Self {
+            scope: LabelScope { constraints },
+            expose,
+            operation,
+        })
     }
-    if !record.apps.is_empty() {
-        constraints.insert(".app".into(), Constraint::Values(record.apps));
-    }
-    Ok(ReadPrincipal {
-        scope: LabelScope { constraints },
-        expose,
-    })
 }
 
 pub(crate) fn write_principal(

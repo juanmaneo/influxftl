@@ -342,9 +342,17 @@ fn expose_applies_to_all_four_encodings_without_mutating_storage() -> TestResult
         "",
     )?;
     assert_status(&response, "200 OK");
+    let originals = datastore.find(&[Selector {
+        class: "~.*".into(),
+        labels: indexmap::IndexMap::new(),
+    }])?;
+    assert_eq!(
+        originals.len(),
+        3,
+        "the storage check must inspect all seeded series"
+    );
     assert!(
-        datastore
-            .find(&[])?
+        originals
             .iter()
             .all(|entry| entry.labels.contains_key(".owner")),
         "redaction must not mutate backend metadata"
@@ -855,5 +863,193 @@ fn sortmeta_uses_java_utf16_key_order() -> TestResult {
         body(&response)?.ends_with("{%F0%90%80%80=supplementary,%EE%80%80=bmp}\n"),
         "TreeMap compares UTF-16 code units, not Unicode scalar values"
     );
+    Ok(())
+}
+
+#[test]
+fn read_authorization_precedes_missing_or_malformed_selectors() -> TestResult {
+    let mut expired = reader();
+    expired.expiry_timestamp = 1;
+    let mut forbidden = reader();
+    forbidden.attributes = Some([(".nofind".into(), "false".into())].into());
+    let mut policy = reader();
+    policy.attributes = Some([(".scope".into(), "private-policy-sentinel".into())].into());
+    let mut invalid_selector = reader();
+    invalid_selector.labels = Some(
+        [(
+            "private-label-sentinel".into(),
+            "~[private-regex-sentinel".into(),
+        )]
+        .into(),
+    );
+    for token in [
+        "invalid-token-sentinel".into(),
+        codec()?.encode_read(&expired)?,
+        codec()?.encode_read(&forbidden)?,
+        codec()?.encode_read(&policy)?,
+        codec()?.encode_read(&invalid_selector)?,
+    ] {
+        for selector in [
+            "",
+            "selector=",
+            "selector=broken",
+            "selector=cpu%7Bbroken%7D",
+        ] {
+            for count in ["", "&gcount=0"] {
+                let response = find(&format!("{selector}{count}"), &token)?;
+                assert_status(&response, "403 Forbidden");
+                for secret in [
+                    &token,
+                    "private-policy-sentinel",
+                    "private-label-sentinel",
+                    "private-regex-sentinel",
+                ] {
+                    assert!(
+                        !response.contains(secret),
+                        "authorization-first errors must not expose token context"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nonpositive_counts_authenticate_without_parsing_selectors_or_reading_directory() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let host = configured()?;
+    let failing: Arc<dyn Datastore> = Arc::new(DirectoryReply::Failure);
+    let unsupported: Arc<dyn Datastore> = Arc::new(DirectoryReply::Unsupported);
+    for datastore in [None, Some(&failing), Some(&unsupported)] {
+        for count in [
+            "gcount=0",
+            "gcount=-1",
+            "limit=0",
+            "limit=1&gcount=-9223372036854775808",
+        ] {
+            for selector in ["", "broken", "cpu%7Bbroken%7D", "%25GG%7B%7D"] {
+                for format in ["text", "json", "warpscript", "clearwarpscript"] {
+                    let response = exchange(
+                        &host,
+                        datastore,
+                        "GET",
+                        &format!("/api/v0/find?selector={selector}&{count}&format={format}"),
+                        &format!("X-Warp10-Token: {token}\r\n"),
+                        "",
+                    )?;
+                    assert_status(&response, "200 OK");
+                    if format == "json" {
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(body(&response)?)?,
+                            json!([])
+                        );
+                    } else {
+                        assert_eq!(
+                            body(&response)?,
+                            "",
+                            "empty pages must not parse selectors or contact storage"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn head_suppresses_entities_for_early_decoding_and_framing_rejections() -> TestResult {
+    let host = configured()?;
+    for (headers, request_body, expected_status) in [
+        ("Content-Encoding: br\r\n", "", "415 Unsupported Media Type"),
+        (
+            "Content-Encoding: gzip\r\n",
+            "invalid-gzip",
+            "400 Bad Request",
+        ),
+        (
+            "Content-Type: application/gzip\r\n",
+            "invalid-gzip",
+            "400 Bad Request",
+        ),
+        ("Content-Length: invalid\r\n", "", "400 Bad Request"),
+        ("Transfer-Encoding: chunked\r\n", "", "411 Length Required"),
+    ] {
+        let get = exchange(&host, None, "GET", "/api/v0/find", headers, request_body)?;
+        let head = exchange(&host, None, "HEAD", "/api/v0/find", headers, request_body)?;
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {expected_status}\r\n")),
+            "{head}"
+        );
+        assert_eq!(
+            body(&head)?,
+            "",
+            "HEAD must suppress even pre-handler failure bodies"
+        );
+        let get_length = get.lines().find(|line| line.starts_with("Content-Length:"));
+        let head_length = head
+            .lines()
+            .find(|line| line.starts_with("Content-Length:"));
+        assert_eq!(
+            head_length, get_length,
+            "HEAD keeps the rejected GET entity length"
+        );
+        assert!(
+            !body(&get)?.is_empty(),
+            "the GET control must contain an error entity"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn text_keeps_original_label_block_when_only_hidden_identities_remain() -> TestResult {
+    let mut record = reader();
+    record.apps.clear();
+    record.owners.clear();
+    record.producers.clear();
+    record.labels = None;
+    let token = codec()?.encode_read(&record)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(MemoryDatastore::new());
+    for (attributes, with_attributes) in [
+        (indexmap::IndexMap::new(), "identity{}{}\n"),
+        (
+            [("a".into(), "value".into())].into(),
+            "identity{}{a=value}\n",
+        ),
+    ] {
+        let entry = Metadata {
+            name: Some("identity".into()),
+            labels: [
+                (".owner".into(), "owner-private-sentinel".into()),
+                (".producer".into(), "producer-private-sentinel".into()),
+            ]
+            .into(),
+            attributes,
+            ..Metadata::default()
+        };
+        datastore.update_metadata(&[entry], false)?;
+        for (flags, expected) in [
+            ("", "identity{}\n"),
+            ("&showattr&sortmeta", with_attributes),
+        ] {
+            let response = exchange(
+                &configured()?,
+                Some(&datastore),
+                "GET",
+                &format!("/api/v0/find?selector=identity%7B%7D{flags}"),
+                &format!("X-Warp10-Token: {token}\r\n"),
+                "",
+            )?;
+            assert_status(&response, "200 OK");
+            assert_eq!(
+                body(&response)?,
+                expected,
+                "hidden identity labels still require their own braces before attributes"
+            );
+            assert!(!response.contains("private-sentinel"));
+        }
+    }
     Ok(())
 }

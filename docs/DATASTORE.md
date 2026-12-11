@@ -25,7 +25,15 @@ both the label and attribute to be absent. Default implementations refuse, never
 fall back to unscoped access. Memory implements all three; InfluxDB implements the two reads
 and refuses destructive scoped deletion because its table drops cannot isolate concurrent tenants.
 Writes receive token-stamped identities from the runtime. These are trusted storage APIs;
-direct Rust calls do not authenticate tokens.
+direct `Datastore` calls do not authenticate tokens.
+
+Embedders can use `ReadPrincipal::authorize(resolver, token, ReadOperation::Find/Fetch)` to
+validate a read token and its complete supported policy without parsing a caller selector or
+contacting storage. Create a fresh principal per request; it is bound to that operation, and
+its `find`/`fetch` methods enforce label-only scope through the backend's scoped methods, never
+an unscoped fallback. Those methods return owned, **unredacted** metadata. Record any original
+output structure needed by an encoding, then call `redact_metadata` before exposing it. Script
+FIND/FETCH and the HTTP metadata endpoint share this API; there are no separate HTTP policies.
 
 `MemoryDatastore` implements it in memory: it is the reference of the semantics below, and what
 `INFLUXFTL_DATASTORE=memory` connects to the `influxftl` binary (data lasts as long as the
@@ -63,15 +71,17 @@ replacement behavior remains a P2/P3 validation task.
 This endpoint is a bounded port of Warp 10 **3.5.0**, verified by `git show` of
 `EgressFindHandler`, `MetadataSerializer`, `PARSESELECTOR`, `SNAPSHOT` and
 `GTSHelper.buildSelector` / `labelsToString` / `parse` in the reference repository. It uses
-the configured host's existing production `PARSESELECTOR` and `FIND` functions with typed
-stack values. No token, selector, parameter or request body becomes executable input source.
+the configured host's production `ReadPrincipal::authorize` with typed `ReadOperation::Find`,
+the shared selector parser and `ReadPrincipal::find`. Script FIND/FETCH use the same principal
+API and policies. No token, selector, parameter or request body becomes executable input source.
 Both Memory and InfluxDB use their existing authorized directory read APIs.
 
 ### Requests and authorization
 
 The path must be exactly `/api/v0/find` (no trailing slash). Like the reference handler,
 it does not restrict the method: normally use GET or POST; HEAD sends the corresponding
-headers and content length without a body, and OPTIONS uses the server's fixed preflight.
+headers and content length without a body (including header/framing and body-decoding
+rejections once the request line is recognized), and OPTIONS uses the server's fixed preflight.
 Parameters come from the query and, for POST with `application/x-www-form-urlencoded`,
 the UTF-8 form body. The first value wins; query values precede body values. HTTP form
 encoding decodes `%HH` and `+` as space. Names/values inside the selector have a separate
@@ -83,12 +93,15 @@ case-insensitive `X-Warp10-Token` header, including an empty `token` value (whic
 Quasar must be configured: unlike the legacy unconfigured script API, this endpoint never
 ignores datastore tokens. Integrity, kind, expiry, startup TRL revocations, `.nofind`, principal
 restrictions, unsupported policies and `.expose` use the same production authorization as
-script FIND. Legacy CAPADD entries, capability grants and the exec bearer cannot substitute.
+script FIND. Authorization precedes selector validation: invalid tokens return `403` even
+when the selector is missing or malformed. With a nonpositive result count, a supplied selector
+is not parsed and no directory/datastore access occurs, even if storage is absent or failing.
+Legacy CAPADD entries, capability grants and the exec bearer cannot substitute.
 Only the standard token header is recognized; configurable Warp 10 header aliases are not ported.
 
 | Parameter | Supported behavior |
 |---|---|
-| `selector` | Required, nonempty. One or more whitespace-separated `class{labels}` selectors, processed in request order. Overlapping selectors can return a series repeatedly. Token constraints replace conflicting caller constraints before pagination. |
+| `selector` | Required; nonempty when the result count is positive. One or more whitespace-separated `class{labels}` selectors, processed in request order. Overlapping selectors can return a series repeatedly. Token constraints replace conflicting caller constraints before pagination. An authenticated nonpositive-count request skips parsing, including an empty or malformed supplied selector. |
 | `gskip` | Signed 64-bit integer; one shared series-skip budget across selectors. Negative values act as zero, matching the HTTP handler (not the stricter script map API). |
 | `limit`, `gcount` | Signed 64-bit result budget shared across selectors. `gcount` overrides `limit`; absent both means no explicit limit. Zero/negative gives an empty result. Both parameters must parse when present. |
 | `showattr` | Presence includes attributes in text, even `showattr=false`. JSON and both script formats always include attributes. |
@@ -99,7 +112,9 @@ Only the standard token header is recognized; configurable Warp 10 header aliase
 
 - **Text:** one percent-encoded class/label selector per line; `showattr` appends an attribute
   block (including `{}` when empty). `.owner` and `.producer` are hidden unless `.expose`
-  is present on the token, regardless of its value. `sortmeta` does not sort the result list.
+  is present on the token, regardless of its value. An originally nonempty label map retains
+  its `{}` block even when all its labels are hidden; `showattr` adds a separate block after it.
+  An originally empty label map still omits its label block. `sortmeta` does not sort the result list.
 - **JSON:** an array of metadata objects with `c` (class), `l` (labels), `a` (attributes),
   `la` (backend last activity). This is **not** the exec stack's GTS JSON; there are no
   datapoints or IDs. `Content-Type: application/json;charset=utf-8`. Object key order and
@@ -134,18 +149,15 @@ fail-closed; this does not add token plugins, quotas, billing, tenant prefixes o
 Results are buffered and all-or-error: no partial JSON, streaming iterator, trailing Java
 `# ERROR:` line or directory-side skip optimization. The datastore returns deterministic
 class/label ordering even when pagination is absent; this is not Warp 10's keyed directory ID
-ordering. Each selector is a separate read, not a cross-selector snapshot. To reuse FIND's
-complete authorization, even a zero-count request parses and reads the first selector; unlike
-the reference it can therefore fail for that selector/backend instead of returning an empty
-page immediately after token validation. Text omits the label block when no public labels
-remain, including an identity-only series after redaction; the reference can retain `{}` in
-that last case. There is no response compression or new TLS support.
+ordering. Each selector is a separate read, not a cross-selector snapshot. There is no response
+compression or new TLS support.
 
 `crates/influxftl/tests/http_find.rs` exercises the public HTTP server over TCP with generated
 Quasar tokens, Memory and directory simulators. It covers all four encodings, hostile metadata,
 encoding layers, pagination/overlap, form/query/header precedence, identity visibility, label-only
-scope, private authentication/regex/backend failures, empty pages/results, HEAD/CORS and explicit
-refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
+scope, private authentication/regex/backend failures, authentication-before-selector errors,
+empty pages without directory access, original label-block preservation, HEAD/CORS (including
+early rejections) and explicit refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
 
 ## InfluxDB 3
 

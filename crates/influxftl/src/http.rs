@@ -110,6 +110,13 @@ impl Rejection {
     }
 }
 
+/// The validated request line, retaining the shared request-head size budget.
+struct RequestLine {
+    method: String,
+    path: String,
+    budget: usize,
+}
+
 /// The line and headers of a request, before its body is read.
 struct RequestHead {
     method: String,
@@ -157,8 +164,8 @@ fn read_line(reader: &mut dyn BufRead, budget: &mut usize) -> Result<String, Rea
     Ok(line.trim_end().to_owned())
 }
 
-/// Read the request line and headers without consuming the request body.
-fn read_request_head(reader: &mut dyn BufRead) -> Result<RequestHead, ReadFailure> {
+/// Read the target before headers or body decoding can reject a recognized HEAD request.
+fn read_request_line(reader: &mut dyn BufRead) -> Result<RequestLine, ReadFailure> {
     let mut budget = MAX_HEAD;
     let line = read_line(reader, &mut budget)?;
     let mut parts = line.split(' ');
@@ -170,6 +177,19 @@ fn read_request_head(reader: &mut dyn BufRead) -> Result<RequestHead, ReadFailur
     if !version.starts_with("HTTP/") {
         return Err(Rejection::Malformed.into());
     }
+    Ok(RequestLine {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        budget,
+    })
+}
+
+/// Read the headers without consuming the request body.
+fn read_request_head(
+    reader: &mut dyn BufRead,
+    line: RequestLine,
+) -> Result<RequestHead, ReadFailure> {
+    let mut budget = line.budget;
     let mut content_length = 0;
     let mut content_type = None;
     let mut content_encoding = None;
@@ -211,8 +231,8 @@ fn read_request_head(reader: &mut dyn BufRead) -> Result<RequestHead, ReadFailur
         return Err(Rejection::BodyTooLarge.into());
     }
     Ok(RequestHead {
-        method: method.to_owned(),
-        path: path.to_owned(),
+        method: line.method,
+        path: line.path,
         content_length,
         content_type,
         content_encoding,
@@ -269,8 +289,9 @@ enum IncomingRequest {
 fn read_request(
     reader: &mut dyn BufRead,
     host_config: &HostConfig,
+    line: RequestLine,
 ) -> Result<IncomingRequest, ReadFailure> {
-    let head = read_request_head(reader)?;
+    let head = read_request_head(reader, line)?;
     if head.method == "OPTIONS" {
         // The body is not consumed and the connection is closed, so reject ambiguous framing.
         let mut has_length = false;
@@ -676,7 +697,11 @@ fn route(
         );
     }
     if target_path == "/api/v0/find" {
-        return Ok(data_api::response(request, datastore, host_config));
+        return Ok(data_api::response(
+            request,
+            datastore.as_deref(),
+            host_config,
+        ));
     }
     match (request.method.as_str(), target_path) {
         (_, "/api/v0/check") => Ok(Response {
@@ -708,12 +733,17 @@ fn handle_configured(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> io::Result<()> {
-    let request = {
+    let (request, find_head_only) = {
         let mut reader = BufReader::new(&mut *connection);
-        read_request(&mut reader, host_config)
+        match read_request_line(&mut reader) {
+            Ok(line) => {
+                let head_only =
+                    line.method == "HEAD" && path_without_query(&line.path) == "/api/v0/find";
+                (read_request(&mut reader, host_config, line), head_only)
+            }
+            Err(failure) => (Err(failure), false),
+        }
     };
-    let find_head_only = matches!(&request, Ok(IncomingRequest::Routed(incoming))
-        if incoming.method == "HEAD" && path_without_query(&incoming.path) == "/api/v0/find");
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => rejection_response(&rejection),

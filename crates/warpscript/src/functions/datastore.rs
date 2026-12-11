@@ -33,7 +33,7 @@ use crate::datastore::{
     get_timestamp, length,
 };
 use crate::datastore_auth::{
-    AuthorizationError, ReadPrincipal, WritePrincipal, hide_identity, read_principal,
+    AuthorizationError, ReadOperation, ReadPrincipal, WritePrincipal, hide_identity,
     write_principal,
 };
 use crate::encoder::GtsEncoder;
@@ -102,7 +102,7 @@ fn read_access(stack: &Stack, token: Option<&Value>) -> Result<Option<ReadPrinci
     let Some(Value::String(text)) = token else {
         return Err(fail("FETCH", "Token must be a string."));
     };
-    read_principal(resolver.as_ref(), text, "FETCH").map(Some)
+    ReadPrincipal::authorize(resolver.as_ref(), text, ReadOperation::Fetch).map(Some)
 }
 
 fn find_metadata(
@@ -115,16 +115,19 @@ fn find_metadata(
         let Value::String(text) = token else {
             return Err(fail(name, "Token must be a string."));
         };
-        Some(read_principal(resolver.as_ref(), text, "FIND")?)
+        Some(ReadPrincipal::authorize(
+            resolver.as_ref(),
+            text,
+            ReadOperation::Find,
+        )?)
     } else {
         None
     };
     match principal {
         Some(access) => {
-            access.scope.constrain_read_selectors(selectors);
-            let mut found = datastore(stack, name)?.find_scoped(selectors, &access.scope)?;
+            let mut found = access.find(datastore(stack, name)?.as_ref(), selectors)?;
             for metadata in &mut found {
-                hide_identity(metadata, access.expose);
+                access.redact_metadata(metadata);
             }
             Ok(found)
         }
@@ -501,12 +504,9 @@ fn fetch(stack: &mut Stack, name: &str, forced: Option<Type>) -> Result<()> {
     let principal = read_access(stack, get(&map, "token"))?;
     let mut series = match principal {
         Some(access) => {
-            access
-                .scope
-                .constrain_read_selectors(&mut request.selectors);
-            let mut fetched = datastore(stack, name)?.fetch_scoped(&request, &access.scope)?;
+            let mut fetched = access.fetch(datastore(stack, name)?.as_ref(), &mut request)?;
             for gts in &mut fetched {
-                hide_identity(&mut gts.metadata, access.expose);
+                access.redact_metadata(&mut gts.metadata);
             }
             fetched
         }
