@@ -22,7 +22,8 @@ pub trait Transport: std::fmt::Debug + Send + Sync {
     /// A server that cannot be reached, or that refuses the query.
     fn query(&self, sql: &str) -> Result<Vec<Row>, InfluxError>;
 
-    /// Write line protocol, with nanosecond timestamps.
+    /// Write line protocol, with nanosecond timestamps. The HTTP transport disables partial
+    /// line acceptance so a rejected request cannot silently store its valid subset.
     ///
     /// # Errors
     ///
@@ -134,7 +135,7 @@ impl Transport for HttpTransport {
 
     fn write(&self, line_protocol: &str) -> Result<(), InfluxError> {
         let path = format!(
-            "/api/v3/write_lp?db={}&precision=nanosecond",
+            "/api/v3/write_lp?db={}&precision=nanosecond&accept_partial=false",
             url_encode(&self.database)
         );
         self.call(

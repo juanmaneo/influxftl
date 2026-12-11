@@ -40,6 +40,7 @@ Goal: WarpScript programs that run on Warp 10 run unchanged on data stored in In
 - With Quasar configured, destructive InfluxDB `DELETE` fails closed (a scoped dry run is supported). Without Quasar, `DELETE` over all time (`NULL NULL`) drops a class table only when every series is selected; tick ranges and partial-table selectors fail.
 - InfluxDB 3 Core has no series index. `FIND` and `FETCH` scan the tag columns of a table, and `FETCH` runs one query per series. Expect slow reads on tables with very many series or rows.
 - Some `FETCH` and `FIND` parameters are refused with an error. The list is in [docs/DATASTORE.md](docs/DATASTORE.md).
+- Writes explicitly disable Core's partial line acceptance. Fresh, memory-only Core 3.12.3 checks cover multiline strings, same-timestamp replacement, seven-day reads and table-name reuse; persisted/compacted history remains unverified. Reproduce with [the disposable compatibility check](docs/INFLUXDB3_COMPATIBILITY.md).
 
 ## 3. Getting started
 

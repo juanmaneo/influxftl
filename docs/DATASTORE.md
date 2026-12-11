@@ -63,8 +63,10 @@ This was checked against the upstream **3.5.0 tag** by source inspection:
 `MemoryDatastore`: all 16 ordered pairs of LONG, DOUBLE, BOOLEAN and STRING in an A-B-A
 sequence (including same-type duplicates), winning position data and metadata, type-filtered
 reads, interleaved ticks, multiple encoders, and subsequent update calls. The old global grouping
-fails all three tests. This is not a live Warp 10 oracle or InfluxDB 3 Core check; Core's physical
-replacement behavior remains a P2/P3 validation task.
+fails all three tests. Fresh, memory-only Core 3.12.3 probes also confirm same-timestamp field
+merging across separate requests: the latest type marker and position win, although unused
+value columns remain. Typed reads must use the marker, not merely a non-null value column.
+Persisted/compacted history still needs validation.
 
 ## HTTP `/api/v0/find`
 
@@ -221,7 +223,17 @@ selects by class and labels, and worth knowing for a table with very many rows o
 
 ### Writes and deletions
 
-`UPDATE` is line protocol (batches of 10 000 lines, nanosecond precision). `DELETE` is limited by
+`UPDATE` is line protocol (batches of 10 000 lines, nanosecond precision). Each HTTP write uses
+`accept_partial=false`: Core's default can retain valid lines even while returning HTTP 400.
+This prevents partial acceptance within a rejected request, not across separate batches or the
+separate metadata write. Successful earlier requests are not rolled back.
+
+The [disposable Core compatibility check](INFLUXDB3_COMPATIBILITY.md) records live 3.12.3 results
+for quoted LF/CR strings, mixed-type replacement, JSON omitted-null fields, auto-creation,
+seven-day reads, table-name reuse, 10 000-line batches and HTTP 413. Live 429 handling and
+persisted/compacted data are not verified.
+
+`DELETE` is limited by
 what InfluxDB 3 Core does: it has no deletion of datapoints, only of tables, and it keeps a
 deleted table under another name. `DELETE` with `NULL NULL` deletes the table of each class
 selected, provided every series of the table is selected, and marks the series with attributes

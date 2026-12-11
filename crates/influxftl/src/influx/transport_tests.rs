@@ -165,7 +165,7 @@ fn lines_are_written_with_nanosecond_timestamps() {
     let request = server.join().expect("the server");
     let (head, body) = split(&request);
     assert!(
-        head.starts_with("POST /api/v3/write_lp?db=my%20db&precision=nanosecond HTTP/1.1\r\n"),
+        head.starts_with("POST /api/v3/write_lp?db=my%20db&precision=nanosecond&accept_partial=false HTTP/1.1\r\n"),
         "{head}"
     );
     assert!(
