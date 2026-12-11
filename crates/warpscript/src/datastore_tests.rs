@@ -238,7 +238,11 @@ fn a_datastore_skips_steps_and_spaces_the_datapoints() {
         count: Some(2),
         ..request(1, 10)
     };
-    assert_eq!(fetched_ticks(&store, &all), [[9, 5]]);
+    assert_eq!(
+        fetched_ticks(&store, &all),
+        [[9, 3]],
+        "timestep-eligible tick 6 advances the anchor even though step skips it"
+    );
 }
 
 #[test]

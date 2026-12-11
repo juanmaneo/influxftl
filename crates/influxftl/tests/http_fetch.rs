@@ -195,6 +195,54 @@ fn text_scopes_before_series_and_point_pagination() -> TestResult {
 }
 
 #[test]
+fn combined_thinning_advances_timestep_anchor_even_for_step_skipped_points() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for (format, expected) in [
+        ("text", "8// cpu{.app=app,tenant=north} 80\n=4// 40\n"),
+        (
+            "fulltext",
+            "8// cpu{.app=app,tenant=north} 80\n4// cpu{.app=app,tenant=north} 40\n",
+        ),
+    ] {
+        let response = fetch(
+            &format!(
+                "selector=cpu%7B%7D&start=1&end=9&skip=1&step=2&timestep=2&count=2&sortmeta&format={format}"
+            ),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(
+            body(&response)?,
+            expected,
+            "{format}: skip first, then advance the anchor for every timestep-eligible point before applying step"
+        );
+    }
+    let raw = fetch(
+        "selector=cpu%7B%7D&start=1&end=9&skip=1&step=2&timestep=2&count=2&format=raw",
+        &token,
+    )?;
+    status(&raw, 200);
+    let encoded = body(&raw)?
+        .split_whitespace()
+        .nth(2)
+        .ok_or(TestError::MissingEncoder)?;
+    let mut decoder = GtsDecoder::new(0, opb64_decode(encoded)?.into());
+    for expected_tick in [8, 4] {
+        assert!(
+            decoder.next()?,
+            "raw output must contain both timestep/step selections"
+        );
+        assert_eq!(
+            decoder.timestamp(),
+            expected_tick,
+            "raw must use the same shared thinning order as text"
+        );
+    }
+    assert!(!decoder.next()?, "count applies after timestep and step");
+    Ok(())
+}
+
+#[test]
 fn fulltext_attributes_and_time_aliases() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
     for bounds in [
@@ -1124,8 +1172,8 @@ fn public_fetch_drives_production_influx_scoped_and_bounded_sql_reads() -> TestR
     status(&response, 200);
     assert_eq!(
         body(&response)?,
-        "8// cpu{.app=app,host=b,tenant=north} 80\n=6// 60\n",
-        "the real Influx adapter must apply authorization before pagination and bounded native thinning"
+        "8// cpu{.app=app,host=b,tenant=north} 80\n=4// 40\n",
+        "the real Influx adapter must apply authorization before pagination, then skip, timestep anchoring, step and count"
     );
     Ok(())
 }

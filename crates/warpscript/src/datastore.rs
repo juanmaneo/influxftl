@@ -81,9 +81,9 @@ pub struct FetchRequest {
     pub keep_empty: bool,
     /// The number of datapoints to skip from the most recent one of the range.
     pub skip: i64,
-    /// Only one datapoint in `step` is fetched (at least 1).
+    /// Only one in `step` timestep-eligible datapoints is fetched (at least 1).
     pub step: i64,
-    /// The least time between two fetched datapoints.
+    /// The least time between eligible datapoints, including those later skipped by `step`.
     pub timestep: Option<i64>,
     /// The number of selected series to skip.
     pub series_skip: i64,
@@ -311,7 +311,8 @@ pub fn length(count: i64) -> usize {
 }
 
 /// The datapoints of the range of a request, most recent first, that the request keeps: those
-/// left after it skips `skip` of them, one in `step`, `timestep` apart, and `count` of them.
+/// left after `skip`, then timestep eligibility/anchor updates, then one in `step`, up to `count`.
+/// Every timestep-eligible point advances the anchor, even when step discards that point.
 /// A datastore applies it to the datapoints it selected in the range (and of the wanted type).
 pub fn thin_range<T>(
     range: impl IntoIterator<Item = (i64, T)>,
@@ -319,28 +320,35 @@ pub fn thin_range<T>(
 ) -> Vec<(i64, T)> {
     let mut thinned = Vec::new();
     let mut last = None;
-    for (seen, (tick, payload)) in range.into_iter().skip(length(request.skip)).enumerate() {
+    let mut steps_to_skip = 0;
+    for (tick, payload) in range.into_iter().skip(length(request.skip)) {
         if request
             .count
             .is_some_and(|count| thinned.len() >= length(count))
         {
             break;
         }
-        let one_in_step = seen as i64 % request.step.max(1) == 0;
         let spaced = match (request.timestep, last) {
             (Some(timestep), Some(last)) => last - tick >= timestep,
             _ => true,
         };
-        if one_in_step && spaced {
-            thinned.push((tick, payload));
-            last = Some(tick);
+        if !spaced {
+            continue;
         }
+        // Warp 10 advances the timestep anchor before step, even for a stepped-over point.
+        last = Some(tick);
+        if steps_to_skip > 0 {
+            steps_to_skip -= 1;
+            continue;
+        }
+        steps_to_skip = request.step.max(1) - 1;
+        thinned.push((tick, payload));
     }
     thinned
 }
 
 /// The datapoints of a series a request fetches, the most recent first: those of the wanted
-/// type in the range, from its end back (skipped, one in `step`, `timestep` apart, `count`
+/// type in the range, from its end back (skipped, `timestep` apart, one in `step`, `count`
 /// of them), and the boundaries around the range.
 fn datapoints<'a>(series: &'a Stored, request: &FetchRequest) -> Vec<(i64, &'a Point)> {
     let wanted = |point: &Point| {

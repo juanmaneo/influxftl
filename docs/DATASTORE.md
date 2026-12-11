@@ -174,7 +174,8 @@ checked with `FETCH.computeTimeRange`, `GTSHelper.tickToString` / `encodeValue`,
 handler's `textDump`, `rawDump`, `jsonDump` and `wrapperDump`. It does not evaluate generated
 WarpScript: it uses `ReadPrincipal::authorize(..., ReadOperation::Fetch)`, real scoped
 `FetchRequest`s, the runtime time-range parser, native thinning, scalar serializers and encoder.
-It does not change script FETCH, FIND, HTTP FIND or UPDATE.
+Script FETCH uses the same shared thinning order described below. FIND, HTTP FIND and UPDATE
+are unchanged.
 
 ### Request and authentication
 
@@ -212,8 +213,8 @@ Owned metadata is redacted before serialization: `.owner` / `.producer` are hidd
 | `count` | Most recent points **per series**, after skip/thinning; signed i64. End plus count starts at the beginning of time. Zero gives no points. Negative counts mean all points subject to server bounds, not an unbounded backend request. Without count a finite time range is required. |
 | `gskip`, `gcount` | One shared series skip/count budget across selectors. Negative values act as zero. Empty series still consume the series page, although they have no output. A nonpositive explicit `gcount` still validates parameters/selector syntax and authentication, but does not contact storage. |
 | `skip` | Most recent points to skip **before** thinning/count, per series. Negative acts as zero. |
-| `step` | At least 1; one in every `step` candidate points after skip. |
-| `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the last retained point, after step. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
+| `step` | At least 1; one in every `step` **timestep-eligible** points after skip, starting with the first eligible point. Ineligible points do not consume the step counter. |
+| `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the previous timestep-eligible point, before step. Every eligible point advances the anchor, even if step then discards it. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
 | `format` | Absent / `text`, `fulltext`, or `raw`. Unknown formats fail rather than falling back to text. |
 | `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
 
@@ -495,7 +496,7 @@ are not written by `influxftl` (no `value_type`) are ignored, and so are those I
 
 `FETCH` reads each series with `ORDER BY time DESC` over `[start, end]` (a tick holds the 1000
 nanoseconds from its microsecond), a `LIMIT` when only `count` and `skip` thin it, and the
-boundaries with one more query each, then applies `skip`, `step`, `timestep` and `count` like the
+boundaries with one more query each, then applies `skip`, `timestep`, `step` and `count` like the
 datastore in memory. `type` is a condition on `value_type`.
 
 The series of a table are found with `SELECT DISTINCT` over its tag columns (InfluxDB 3 Core
@@ -552,6 +553,17 @@ first. A `metaset` string is read as OPB64, AES-unwrapped and gunzipped;
 a byte array is read as raw compact Thrift. Both require `warp.aes.metasets`. A MetaSet supplies
 the exact class/label identities, expiry, optional time bounds and maximum duration/count; explicit
 `boundary.pre` and `boundary.post` are refused.
+
+Thinning matches the **3.5.0** store order: `skip` first, then timestep eligibility and anchor
+advancement, then `step`, then output `count`. The anchor advances on every timestep-eligible
+point, including points discarded by step; timestep-ineligible points do not consume step.
+For ticks `9..1`, `start=1`, `end=9`, `skip=1`, `timestep=2`, `step=2`, `count=2`, both script
+and HTTP fetch return ticks **`8,4`**, not `8,6`. This is source-verified against
+[`StandaloneStoreClient`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/standalone/StandaloneStoreClient.java)
+and [`MultiScanGTSDecoderIterator`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/continuum/store/MultiScanGTSDecoderIterator.java);
+reference script `FETCH` passes both parameters unchanged to the store. Boundary samples remain
+outside the range's thinning/count budgets. Public HTTP, datastore and script regressions cover
+this ordering, including irregular ticks and standalone step/timestep controls.
 
 Not supported, and refused with `<FUNCTION> does not support the '<parameter>' parameter.`:
 `gts`, `extra`, `typeattr`, `selpairs`, `active.after`, `quiet.after`, `sample`, `wtimestamp`,
