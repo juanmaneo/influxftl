@@ -1,0 +1,1289 @@
+// Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
+
+//! Fetch conformance through the public configured HTTP server over TCP.
+
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use influxftl::host::{CONFIG_VARIABLE, HTTP_BEARER_TOKEN_VARIABLE};
+use influxftl::{HostConfig, http};
+use warpscript::Value;
+use warpscript::datastore::{Datastore, DeleteRequest, FetchRequest, MemoryDatastore, Selector};
+use warpscript::datastore_auth::LabelScope;
+use warpscript::encoder::GtsDecoder;
+use warpscript::encoding::{hex_encode, opb64_decode};
+use warpscript::error::datastore::DatastoreError;
+use warpscript::format::url_encode;
+use warpscript::gts::{GeoTimeSerie, Metadata, NO_ELEVATION, NO_LOCATION};
+use warpscript::quasar::{QuasarCodec, ReadToken, WriteToken};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error("server thread panicked")]
+    ServerPanicked,
+    #[error("response lacks body separator")]
+    MissingBody,
+    #[error("raw response lacks encoder")]
+    MissingEncoder,
+}
+
+fn codec() -> Result<QuasarCodec, Box<dyn Error>> {
+    Ok(QuasarCodec::new(&[0; 16], &[1; 16])?)
+}
+
+fn configured() -> Result<HostConfig, Box<dyn Error>> {
+    configured_properties(serde_json::json!({}))
+}
+
+fn configured_properties(mut properties: serde_json::Value) -> Result<HostConfig, Box<dyn Error>> {
+    properties["warp.aes.token"] = format!("hex:{}", hex_encode(&[0; 16])).into();
+    properties["warp.hash.token"] = format!("hex:{}", hex_encode(&[1; 16])).into();
+    properties["warp.hash.app"] = format!("hex:{}", hex_encode(&[2; 16])).into();
+    let encoded = properties.to_string();
+    Ok(HostConfig::from_lookup(&|name| match name {
+        CONFIG_VARIABLE => Some(OsString::from(&encoded)),
+        HTTP_BEARER_TOKEN_VARIABLE => Some(OsString::from("exec-only")),
+        _ => None,
+    })?)
+}
+
+fn reader() -> ReadToken {
+    ReadToken {
+        issuance_timestamp: 1,
+        expiry_timestamp: i64::MAX,
+        lookup: None,
+        groovy: None,
+        max_fetch_size: None,
+        app_name: Some("issuer".into()),
+        apps: vec!["app".into()],
+        owners: vec![vec![3; 16]],
+        producers: vec![vec![3; 16]],
+        billed_id: vec![3; 16],
+        hooks: None,
+        attributes: None,
+        labels: Some([("tenant".into(), "=north".into())].into()),
+        dataviz: None,
+    }
+}
+
+fn series(name: &str, tenant: &str, points: i64) -> GeoTimeSerie {
+    let mut result = GeoTimeSerie::new();
+    result.metadata.name = Some(name.into());
+    result.metadata.labels = [
+        ("tenant".into(), tenant.into()),
+        (
+            ".owner".into(),
+            "03030303-0303-0303-0303-030303030303".into(),
+        ),
+        (
+            ".producer".into(),
+            "03030303-0303-0303-0303-030303030303".into(),
+        ),
+        (".app".into(), "app".into()),
+    ]
+    .into();
+    result.metadata.attributes = [("unit".into(), "a + ' é".into())].into();
+    for tick in 1..=points {
+        result.set_value(
+            tick,
+            NO_LOCATION,
+            NO_ELEVATION,
+            &Value::Long(tick * 10),
+            false,
+        );
+    }
+    result
+}
+
+fn store() -> Result<Arc<dyn Datastore>, Box<dyn Error>> {
+    let memory = MemoryDatastore::new();
+    memory.update(&[
+        series("aaa", "south", 9),
+        series("cpu", "north", 9),
+        series("ram", "north", 9),
+    ])?;
+    memory.update_metadata(&[series("cpu", "north", 0).metadata], false)?;
+    Ok(Arc::new(memory))
+}
+
+fn exchange(
+    host: &HostConfig,
+    datastore: Option<&Arc<dyn Datastore>>,
+    method: &str,
+    query: &str,
+    headers: &str,
+    input: &[u8],
+) -> Result<String, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    write!(
+        client,
+        "{method} /api/v0/fetch{query} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n",
+        input.len()
+    )?;
+    client.write_all(input)?;
+    thread::scope(|scope| {
+        let server = scope.spawn(|| http::serve_with_config(&listener, Some(1), datastore, host));
+        let mut response = String::new();
+        let read_result = client.read_to_string(&mut response);
+        drop(client);
+        let joined = server.join().map_err(|_| {
+            io::Error::new(io::ErrorKind::ConnectionAborted, TestError::ServerPanicked)
+        })?;
+        joined?;
+        read_result?;
+        Ok(response)
+    })
+}
+
+fn body(response: &str) -> Result<&str, TestError> {
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, content)| content)
+        .ok_or(TestError::MissingBody)
+}
+
+fn status(response: &str, expected: u16) {
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {expected} ")),
+        "{response}"
+    );
+    assert!(
+        response.contains("Access-Control-Allow-Origin: *\r\n"),
+        "fetch needs CORS: {response}"
+    );
+    assert!(
+        response.contains("X-Warp10-Timeunit: 1000000\r\n"),
+        "fetch needs the platform time unit: {response}"
+    );
+}
+
+fn fetch(parameters: &str, token: &str) -> Result<String, Box<dyn Error>> {
+    exchange(
+        &configured()?,
+        Some(&store()?),
+        "GET",
+        &format!("?{parameters}"),
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )
+}
+
+#[test]
+fn text_scopes_before_series_and_point_pagination() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let response = fetch(
+        "selector=~.*%7Btenant=south,.owner=forged%7D&end=9&timespan=9&gskip=1&gcount=1&skip=1&step=2&count=2&sortmeta=false",
+        &token,
+    )?;
+    status(&response, 200);
+    assert_eq!(
+        body(&response)?,
+        "8// ram{.app=app,tenant=north} 80\n=6// 60\n",
+        "scope must precede series pagination, points must be newest first"
+    );
+    Ok(())
+}
+
+#[test]
+fn fulltext_attributes_and_time_aliases() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for bounds in [
+        "start=8&stop=9",
+        "start=9&end=8",
+        "now=9&timespan=2",
+        "start=8&timespan=2",
+    ] {
+        let response = fetch(
+            &format!("selector=cpu%7B%7D&{bounds}&format=fulltext&showattr=false&sortmeta=false"),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(
+            body(&response)?,
+            "9// cpu{.app=app,tenant=north}{unit=a%20%2B%20%27%20%C3%A9} 90\n8// cpu{.app=app,tenant=north}{unit=a%20%2B%20%27%20%C3%A9} 80\n"
+        );
+    }
+    for bounds in [
+        "end=9&timespan=-2",
+        "end=9&count=2",
+        "end=9&timespan=PT0.000002S",
+        "start=1970-01-01T00%3A00%3A00.000008Z&end=1970-01-01T00%3A00%3A00.000009Z",
+    ] {
+        let response = fetch(&format!("selector=cpu%7B%7D&{bounds}&sortmeta"), &token)?;
+        status(&response, 200);
+        assert_eq!(
+            body(&response)?,
+            "9// cpu{.app=app,tenant=north} 90\n=8// 80\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn header_precedes_query_and_query_precedes_form() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let response = exchange(
+        &configured()?,
+        Some(&store()?),
+        "POST",
+        "?selector=cpu%7B%7D&end=9&count=1&token=invalid",
+        &format!(
+            "x-warp10-token: {token}\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\n"
+        ),
+        b"selector=ram%7B%7D&count=2",
+    )?;
+    status(&response, 200);
+    assert!(body(&response)?.contains("cpu{"), "query must precede form");
+    let denied = exchange(
+        &configured()?,
+        None,
+        "GET",
+        &format!("?token={token}&gcount=0"),
+        "X-Warp10-Token: invalid\r\n",
+        b"",
+    )?;
+    status(&denied, 403);
+    let form = exchange(
+        &configured()?,
+        Some(&store()?),
+        "POST",
+        "",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        format!(
+            "token={}&selector=cpu%7B%7D&end=9&count=1",
+            url_encode(&token)
+        )
+        .as_bytes(),
+    )?;
+    status(&form, 200);
+    Ok(())
+}
+
+#[test]
+fn invalid_tokens_and_denials_precede_empty_pages_and_selectors() -> TestResult {
+    let token_codec = codec()?;
+    let mut records = Vec::new();
+    let mut expired = reader();
+    expired.expiry_timestamp = 0;
+    records.push(expired);
+    for policy in [".nofetch", ".nofind", ".scope", "accel.nocache"] {
+        let mut denied = reader();
+        denied.attributes = Some([(policy.into(), "false".into())].into());
+        records.push(denied);
+    }
+    let mut malformed_scope = reader();
+    malformed_scope.labels = Some([("private-name".into(), "~[".into())].into());
+    records.push(malformed_scope);
+    let writer = WriteToken {
+        issuance_timestamp: 1,
+        expiry_timestamp: i64::MAX,
+        lookup: None,
+        producer_id: vec![3; 16],
+        owner_id: vec![3; 16],
+        app_name: "app".into(),
+        indices: None,
+        labels: None,
+        attributes: None,
+    };
+    let mut credentials = vec![
+        "private-invalid-token".into(),
+        "exec-only".into(),
+        token_codec.encode_write(&writer)?,
+    ];
+    for record in records {
+        credentials.push(token_codec.encode_read(&record)?);
+    }
+    for credential in credentials {
+        let response = exchange(
+            &configured()?,
+            None,
+            "GET",
+            "?selector=malformed&gcount=0",
+            &format!("X-Warp10-Token: {credential}\r\n"),
+            b"",
+        )?;
+        status(&response, 403);
+        assert_eq!(body(&response)?, "Missing or invalid token.");
+        assert!(
+            !response.contains(&credential),
+            "credential must stay private"
+        );
+        assert!(
+            !response.contains("private-name"),
+            "token selector cause must stay private"
+        );
+    }
+    let unconfigured = exchange(
+        &HostConfig::default(),
+        Some(&store()?),
+        "GET",
+        "?token=anything&gcount=0",
+        "",
+        b"",
+    )?;
+    status(&unconfigured, 403);
+    let missing = exchange(&configured()?, None, "GET", "", "", b"")?;
+    status(&missing, 403);
+    Ok(())
+}
+
+#[test]
+fn expose_is_presence_based_in_text_and_raw_is_native_encoding() -> TestResult {
+    let mut exposed = reader();
+    exposed.attributes = Some([(".expose".into(), "false".into())].into());
+    let response = fetch(
+        "selector=cpu%7B%7D&end=9&count=2&format=raw&sortmeta",
+        &codec()?.encode_read(&exposed)?,
+    )?;
+    status(&response, 200);
+    let line = body(&response)?.trim_end();
+    let fields: Vec<_> = line.split(' ').collect();
+    assert_eq!(fields.first(), Some(&"0//2"));
+    assert!(line.contains(".owner="), "expose permits identity");
+    let encoded = fields.get(2).ok_or(TestError::MissingEncoder)?;
+    let bytes = opb64_decode(encoded)?;
+    let mut decoder = GtsDecoder::new(0, bytes.into());
+    assert!(decoder.next()?);
+    assert_eq!(decoder.timestamp(), 9);
+    assert!(decoder.next()?);
+    assert_eq!(decoder.timestamp(), 8);
+    assert!(!decoder.next()?);
+    let hidden = fetch(
+        "selector=cpu%7B%7D&end=9&count=1&format=raw",
+        &codec()?.encode_read(&reader())?,
+    )?;
+    status(&hidden, 200);
+    assert!(!body(&hidden)?.contains(".owner"));
+    Ok(())
+}
+
+#[test]
+fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for extra in [
+        "format=json",
+        "format=wrapper",
+        "format=pack",
+        "format=tsv",
+        "format=fulltsv",
+        "format=null",
+        "format=unknown",
+        "dedup",
+        "sample=1",
+        "boundary.pre=1",
+        "boundary.post=1",
+        "activeafter=0",
+        "quietafter=0",
+        "showerrors",
+        "attr.foo=bar",
+        "find.attr.foo=bar",
+        "nocache",
+        "unpack",
+        "limit=1",
+        "unknown=1",
+        "now=9",
+        "stop=9",
+        "count=bad",
+        "gcount=bad",
+        "step=0",
+        "timestep=0",
+        "timespan=-2&count=1",
+    ] {
+        let response = fetch(&format!("selector=cpu%7B%7D&start=1&end=9&{extra}"), &token)?;
+        status(&response, 400);
+    }
+    for bounds in [
+        "",
+        "start=1",
+        "end=9",
+        "end=bad&count=1",
+        "end=9&timespan=P1M",
+        "start=1&end=9&timespan=1",
+    ] {
+        status(
+            &fetch(&format!("selector=cpu%7B%7D&{bounds}"), &token)?,
+            400,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn head_and_empty_authenticated_pages_do_not_need_storage() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let headers = format!("X-Warp10-Token: {token}\r\n");
+    let response = exchange(
+        &configured()?,
+        Some(&store()?),
+        "HEAD",
+        "?selector=cpu%7B%7D&end=9&count=1",
+        &headers,
+        b"",
+    )?;
+    status(&response, 200);
+    assert_eq!(body(&response)?, "");
+    let empty = exchange(
+        &configured()?,
+        None,
+        "GET",
+        "?selector=cpu%7B%7D&end=9&count=1&gcount=0",
+        &headers,
+        b"",
+    )?;
+    status(&empty, 200);
+    assert_eq!(body(&empty)?, "");
+    let absent = exchange(
+        &configured()?,
+        None,
+        "GET",
+        "?selector=cpu%7B%7D&end=9&count=1",
+        &headers,
+        b"",
+    )?;
+    status(&absent, 500);
+    Ok(())
+}
+
+#[test]
+fn limits_refuse_instead_of_silently_truncating() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for extra in ["count=1001", "gcount=101", "gskip=1001", "skip=100001"] {
+        status(
+            &fetch(&format!("selector=cpu%7B%7D&start=1&end=9&{extra}"), &token)?,
+            413,
+        );
+    }
+    let memory = MemoryDatastore::new();
+    memory.update(&[series("cpu", "north", 1001)])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&start=1&end=1001",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 413);
+    assert!(
+        !body(&response)?.contains("cpu{"),
+        "no partial data on overflow"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FailingStore;
+impl Datastore for FailingStore {
+    fn find(&self, _: &[Selector]) -> warpscript::Result<Vec<Metadata>> {
+        Err(DatastoreError::Unnamed.into())
+    }
+    fn fetch(&self, _: &FetchRequest) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        Err(DatastoreError::Unnamed.into())
+    }
+    fn update(&self, _: &[GeoTimeSerie]) -> warpscript::Result<()> {
+        Err(DatastoreError::Unnamed.into())
+    }
+    fn update_metadata(&self, _: &[Metadata], _: bool) -> warpscript::Result<()> {
+        Err(DatastoreError::Unnamed.into())
+    }
+    fn delete(&self, _: &DeleteRequest) -> warpscript::Result<Vec<Metadata>> {
+        Err(DatastoreError::Unnamed.into())
+    }
+    fn fetch_scoped(
+        &self,
+        _: &FetchRequest,
+        _: &LabelScope,
+    ) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        Err(DatastoreError::NotConnected {
+            function: "private-backend-secret".into(),
+        }
+        .into())
+    }
+}
+
+#[test]
+fn backend_and_selector_causes_are_private() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let datastore: Arc<dyn Datastore> = Arc::new(FailingStore);
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&end=9&count=1",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 500);
+    assert!(!response.contains("private-backend-secret"));
+    let malformed = fetch("selector=~%5B%7B%7D&end=9&count=1", &token)?;
+    status(&malformed, 400);
+    Ok(())
+}
+
+#[test]
+fn startup_revocations_apply_before_pagination() -> TestResult {
+    let token_codec = codec()?;
+    let token = token_codec.encode_read(&reader())?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    for (index, contents) in [
+        format!("{:016x}\n", token_codec.token_revocation_hash(&token)),
+        "+issuer\n".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let directory = std::env::current_dir()?.join("../../target").join(format!(
+            "http-fetch-trl-{}-{unique}-{index}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(
+            directory.join("host.full.1-0123456789abcdef0123456789abcdef.trl"),
+            contents,
+        )?;
+        let host = configured_properties(
+            serde_json::json!({"warp.trl.dir": directory, "warp.trl.startup.delay": "0"}),
+        )?;
+        let response = exchange(
+            &host,
+            None,
+            "GET",
+            "?gcount=0",
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&response, 403);
+        assert_eq!(
+            body(&response)?,
+            "Missing or invalid token.",
+            "both token hashes and issuer revocations must use the shared principal"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_is_label_only_and_absence_considers_attributes() -> TestResult {
+    let memory = MemoryDatastore::new();
+    let mut attribute_only = series("aaa", "south", 1);
+    attribute_only.metadata.labels.shift_remove("tenant");
+    attribute_only
+        .metadata
+        .attributes
+        .insert("tenant".into(), "north".into());
+    let mut forbidden_attribute = series("bbb", "north", 1);
+    forbidden_attribute
+        .metadata
+        .attributes
+        .insert("secret".into(), "present".into());
+    memory.update(&[
+        attribute_only.clone(),
+        forbidden_attribute.clone(),
+        series("cpu", "north", 1),
+    ])?;
+    memory.update_metadata(
+        &[attribute_only.metadata, forbidden_attribute.metadata],
+        false,
+    )?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let mut scoped = reader();
+    scoped.labels = Some(
+        [
+            ("tenant".into(), "=north".into()),
+            ("secret".into(), "=".into()),
+        ]
+        .into(),
+    );
+    let token = codec()?.encode_read(&scoped)?;
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=~.*%7B%7D&end=1&count=1&gcount=1&sortmeta",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 200);
+    assert_eq!(
+        body(&response)?,
+        "1// cpu{.app=app,tenant=north} 10\n",
+        "neither attribute-only positive scope nor forbidden attribute absence may consume the page"
+    );
+    Ok(())
+}
+
+#[test]
+fn selectors_share_series_budgets_count_empty_series_and_keep_overlap_semantics() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let response = fetch(
+        "selector=cpu%7B%7D+ram%7B%7D&end=9&count=1&gskip=1&gcount=1&sortmeta",
+        &token,
+    )?;
+    status(&response, 200);
+    assert_eq!(body(&response)?, "9// ram{.app=app,tenant=north} 90\n");
+    let overlap = fetch(
+        "selector=cpu%7B%7D+cpu%7B%7D&end=9&count=1&sortmeta",
+        &token,
+    )?;
+    status(&overlap, 200);
+    assert_eq!(
+        body(&overlap)?,
+        "9// cpu{.app=app,tenant=north} 90\n",
+        "consecutive identical metadata share the reference count budget"
+    );
+    let repeated = fetch(
+        "selector=cpu%7B%7D+ram%7B%7D+cpu%7B%7D&end=9&count=1&sortmeta",
+        &token,
+    )?;
+    status(&repeated, 200);
+    assert_eq!(
+        body(&repeated)?.lines().count(),
+        3,
+        "selectors are not globally deduplicated"
+    );
+    let memory = MemoryDatastore::new();
+    memory.update(&[series("bbb", "north", 1)])?;
+    memory.update_metadata(&[series("aaa", "north", 0).metadata], false)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    for (gskip, expected) in [(0, ""), (1, "1// bbb{.app=app,tenant=north} 10\n")] {
+        let paged = exchange(
+            &configured()?,
+            Some(&datastore),
+            "GET",
+            &format!("?selector=~.*%7B%7D&end=1&count=1&gcount=1&gskip={gskip}&sortmeta"),
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&paged, 200);
+        assert_eq!(
+            body(&paged)?,
+            expected,
+            "series pagination must include empty metadata"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn position_and_scalar_values_use_runtime_encodings_without_execution() -> TestResult {
+    let memory = MemoryDatastore::new();
+    let mut located = series("cpu", "north", 0);
+    let point = warpscript::geoxp::to_geoxp_point(48.0, 2.0);
+    located.set_value(1, point, 123, &Value::from("' DROP 123 ' é + %\n"), false);
+    let mut boolean = series("boolean", "north", 0);
+    boolean.set_value(1, NO_LOCATION, NO_ELEVATION, &Value::Boolean(true), false);
+    let mut double = series("double", "north", 0);
+    double.set_value(1, NO_LOCATION, NO_ELEVATION, &Value::Double(1.25), false);
+    memory.update(&[located, boolean, double])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=~.*%7B%7D&end=1&count=1",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 200);
+    assert!(body(&response)?.contains("/123 cpu{"));
+    assert!(
+        body(&response)?.contains("'%27%20DROP%20123%20%27%20%C3%A9%20%2B%20%25%0A'"),
+        "strings must use native percent encoding, never executable source"
+    );
+    assert!(body(&response)?.contains(" T\n"));
+    assert!(body(&response)?.contains(" 1.25\n"));
+    Ok(())
+}
+
+#[test]
+fn series_total_points_and_expanded_output_have_hard_limits() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let headers = format!("X-Warp10-Token: {token}\r\n");
+    let many = MemoryDatastore::new();
+    let classes: Vec<_> = (0..101)
+        .map(|index| series(&format!("s{index:03}"), "north", 1))
+        .collect();
+    many.update(&classes)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(many);
+    let too_many = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=~.*%7B%7D&end=1&count=1",
+        &headers,
+        b"",
+    )?;
+    status(&too_many, 413);
+    let explicit = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=~.*%7B%7D&end=1&count=1&gcount=100",
+        &headers,
+        b"",
+    )?;
+    status(&explicit, 200);
+    assert_eq!(body(&explicit)?.lines().count(), 100);
+    let large = MemoryDatastore::new();
+    let records: Vec<_> = (0..11)
+        .map(|index| series(&format!("p{index}"), "north", 1000))
+        .collect();
+    large.update(&records)?;
+    let large_store: Arc<dyn Datastore> = Arc::new(large);
+    status(
+        &exchange(
+            &configured()?,
+            Some(&large_store),
+            "GET",
+            "?selector=~.*%7B%7D&end=1000&count=1000",
+            &headers,
+            b"",
+        )?,
+        413,
+    );
+    let huge = MemoryDatastore::new();
+    let mut text = series("huge", "north", 0);
+    text.set_value(
+        1,
+        NO_LOCATION,
+        NO_ELEVATION,
+        &Value::from("é".repeat(2 * 1024 * 1024)),
+        false,
+    );
+    huge.update(&[text])?;
+    let huge_store: Arc<dyn Datastore> = Arc::new(huge);
+    status(
+        &exchange(
+            &configured()?,
+            Some(&huge_store),
+            "GET",
+            "?selector=huge%7B%7D&end=1&count=1",
+            &headers,
+            b"",
+        )?,
+        413,
+    );
+    let selectors = std::iter::repeat_n("cpu{}", 17)
+        .collect::<Vec<_>>()
+        .join(" ");
+    status(
+        &fetch(
+            &format!("selector={}&end=1&count=1", url_encode(&selectors)),
+            &token,
+        )?,
+        413,
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_forms_numbers_aliases_and_backend_headers_are_rejected() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let headers = format!("X-Warp10-Token: {token}\r\n");
+    for query in [
+        "?%=x",
+        "?selector=%GG",
+        "?selector=cpu%7B%7D&end=1&count=x",
+        "?selector=cpu%7B%7D&end=1&timespan=-9223372036854775808",
+        "?selector=cpu%7B%7D&end=1&timespan=-bad",
+        "?selector=cpu%7B%7D&end=9&count=1&timestep=2",
+        "?selector=cpu%7B%7D&start=1&end=9&timestep=P1M",
+        "?selector=cpu%7B%7D&start=1&end=9&timestep=bad",
+        "?selector=cpu%7B%7D&start=1&end=9&gskip=bad",
+        "?selector=cpu%7B%7D&start=1&end=9&skip=bad",
+        "?selector=cpu%7B%7D&start=1&end=9&step=bad",
+        "?selector=cpu%7B%7D&stop=1&now=1&count=1",
+        "?selector=broken&end=1&count=1&gcount=0",
+        "?end=1&count=1",
+        "?selector=&end=1&count=1",
+    ] {
+        status(
+            &exchange(&configured()?, None, "GET", query, &headers, b"")?,
+            400,
+        );
+    }
+    let invalid_utf8 = exchange(
+        &configured()?,
+        None,
+        "POST",
+        "",
+        &format!("{headers}Content-Type: application/x-www-form-urlencoded\r\n"),
+        &[0xff],
+    )?;
+    status(&invalid_utf8, 400);
+    for extra in [
+        "X-Warp10-Fetch-Signature: 0:0\r\n",
+        "X-Warp10-Find-Attr-Foo: x\r\n",
+        "X-Warp10-Attr-Foo: x\r\n",
+    ] {
+        status(
+            &exchange(
+                &configured()?,
+                Some(&store()?),
+                "GET",
+                "?selector=cpu%7B%7D&end=1&count=1",
+                &format!("{headers}{extra}"),
+                b"",
+            )?,
+            400,
+        );
+    }
+    let spaced = fetch(
+        "selector=cpu%7B%7D&start=1&end=9&timestep=PT0.000003S&sortmeta",
+        &token,
+    )?;
+    status(&spaced, 200);
+    assert_eq!(
+        body(&spaced)?,
+        "9// cpu{.app=app,tenant=north} 90\n=6// 60\n=3// 30\n"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct UnscopedStore;
+impl Datastore for UnscopedStore {
+    fn find(&self, _: &[Selector]) -> warpscript::Result<Vec<Metadata>> {
+        Ok(Vec::new())
+    }
+    fn fetch(&self, _: &FetchRequest) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        Ok(Vec::new())
+    }
+    fn update(&self, _: &[GeoTimeSerie]) -> warpscript::Result<()> {
+        Ok(())
+    }
+    fn update_metadata(&self, _: &[Metadata], _: bool) -> warpscript::Result<()> {
+        Ok(())
+    }
+    fn delete(&self, _: &DeleteRequest) -> warpscript::Result<Vec<Metadata>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn unscoped_backends_fail_closed() -> TestResult {
+    let datastore: Arc<dyn Datastore> = Arc::new(UnscopedStore);
+    let token = codec()?.encode_read(&reader())?;
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&end=1&count=1",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 500);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct InvalidDataStore {
+    number: f64,
+}
+impl Datastore for InvalidDataStore {
+    fn find(&self, _: &[Selector]) -> warpscript::Result<Vec<Metadata>> {
+        Ok(Vec::new())
+    }
+    fn fetch(&self, _: &FetchRequest) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        Ok(Vec::new())
+    }
+    fn update(&self, _: &[GeoTimeSerie]) -> warpscript::Result<()> {
+        Ok(())
+    }
+    fn update_metadata(&self, _: &[Metadata], _: bool) -> warpscript::Result<()> {
+        Ok(())
+    }
+    fn delete(&self, _: &DeleteRequest) -> warpscript::Result<Vec<Metadata>> {
+        Ok(Vec::new())
+    }
+    fn fetch_scoped(
+        &self,
+        request: &FetchRequest,
+        _: &LabelScope,
+    ) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        if request.series_skip > 0 {
+            return Ok(Vec::new());
+        }
+        let mut result = series("cpu", "north", 0);
+        result.set_value(
+            1,
+            NO_LOCATION,
+            NO_ELEVATION,
+            &Value::Double(self.number),
+            false,
+        );
+        Ok(vec![result])
+    }
+}
+
+#[test]
+fn all_nonfinite_values_are_refused_before_any_encoding() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let datastore: Arc<dyn Datastore> = Arc::new(InvalidDataStore { number });
+        for format in ["text", "fulltext", "raw"] {
+            let response = exchange(
+                &configured()?,
+                Some(&datastore),
+                "GET",
+                &format!("?selector=cpu%7B%7D&end=1&count=1&format={format}"),
+                &format!("X-Warp10-Token: {token}\r\n"),
+                b"",
+            )?;
+            status(&response, 500);
+            assert!(
+                !body(&response)?.contains("cpu{"),
+                "no partial data may leave the edge"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_stored_types_are_explicitly_refused_not_coerced() -> TestResult {
+    let memory = MemoryDatastore::new();
+    let mut text = series("cpu", "north", 0);
+    text.set_value(
+        2,
+        NO_LOCATION,
+        NO_ELEVATION,
+        &Value::from("not a number"),
+        false,
+    );
+    memory.update(&[series("cpu", "north", 1), text])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "fulltext", "raw"] {
+        let response = exchange(
+            &configured()?,
+            Some(&datastore),
+            "GET",
+            &format!("?selector=cpu%7B%7D&start=1&end=2&count=1&format={format}"),
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&response, 400);
+        assert!(
+            body(&response)?.contains("mixed stored value types"),
+            "mixed types must never be a lossy 200 response: {response}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn thinning_has_candidate_limits_instead_of_unbounded_datastore_requests() -> TestResult {
+    let memory = MemoryDatastore::new();
+    memory.update(&[series("cpu", "north", 10_001)])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let headers = format!("X-Warp10-Token: {token}\r\n");
+    let limited = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&start=1&end=10001&step=10000&count=2",
+        &headers,
+        b"",
+    )?;
+    status(&limited, 413);
+    assert!(!body(&limited)?.contains("cpu{"));
+    let complete = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&start=1&end=10001&step=10000&count=1",
+        &headers,
+        b"",
+    )?;
+    status(&complete, 200);
+    assert!(body(&complete)?.starts_with("10001// "));
+    let many = MemoryDatastore::new();
+    let records: Vec<_> = (0..11)
+        .map(|index| series(&format!("s{index}"), "north", 10_000))
+        .collect();
+    many.update(&records)?;
+    let many_store: Arc<dyn Datastore> = Arc::new(many);
+    let aggregate = exchange(
+        &configured()?,
+        Some(&many_store),
+        "GET",
+        "?selector=~.*%7B%7D&start=1&end=10000&step=10000&count=1",
+        &headers,
+        b"",
+    )?;
+    status(&aggregate, 413);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct InfluxQueries;
+
+impl influxftl::influx::transport::Transport for InfluxQueries {
+    fn query(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<influxftl::influx::transport::Row>, influxftl::influx::InfluxError> {
+        use serde_json::json;
+        let response = if sql.contains("information_schema.columns") {
+            let mut schema = Vec::new();
+            for column in [".app", ".owner", ".producer", "tenant", "host"] {
+                schema.push(json!({"table_name": "cpu", "column_name": column, "data_type": "Dictionary(Int32, Utf8)"}));
+            }
+            for (column, data_type) in [
+                ("time", "Timestamp(Nanosecond, None)"),
+                ("value_type", "Utf8"),
+                ("value_l", "Int64"),
+            ] {
+                schema.push(
+                    json!({"table_name": "cpu", "column_name": column, "data_type": data_type}),
+                );
+            }
+            serde_json::Value::Array(schema)
+        } else if sql.starts_with("SELECT DISTINCT") {
+            let mut found = Vec::new();
+            for (host, tenant) in [("0", "south"), ("a", "north"), ("b", "north")] {
+                found.push(json!({".app": "app", ".owner": "03030303-0303-0303-0303-030303030303", ".producer": "03030303-0303-0303-0303-030303030303", "tenant": tenant, "host": host}));
+            }
+            serde_json::Value::Array(found)
+        } else {
+            assert!(
+                sql.contains("ORDER BY time DESC LIMIT "),
+                "all datapoint queries, including thinning, must have SQL row bounds: {sql}"
+            );
+            assert!(
+                !sql.contains("'south'"),
+                "unauthorized series must never cause a datapoint request: {sql}"
+            );
+            if sql.ends_with("LIMIT 0") {
+                json!([])
+            } else {
+                assert!(
+                    sql.contains("\"host\" = 'b'"),
+                    "gskip must consume the first authorized series before data reads: {sql}"
+                );
+                if sql.contains("\"value_type\" = 'l'") {
+                    json!([{"ts":9000, "value_type":"l", "value_l":90}])
+                } else if sql.contains("\"value_type\" = ") {
+                    json!([])
+                } else {
+                    assert!(
+                        sql.ends_with("LIMIT 10002"),
+                        "bounded candidate query must include skip without SQL thinning: {sql}"
+                    );
+                    serde_json::Value::Array(
+                        (1..=9)
+                            .rev()
+                            .map(
+                                |tick| json!({"ts":tick*1000, "value_type":"l", "value_l":tick*10}),
+                            )
+                            .collect(),
+                    )
+                }
+            }
+        };
+        Ok(serde_json::from_value(response)?)
+    }
+    fn write(&self, _: &str) -> Result<(), influxftl::influx::InfluxError> {
+        Err(influxftl::influx::InfluxError::NotRows)
+    }
+    fn delete_table(&self, _: &str) -> Result<(), influxftl::influx::InfluxError> {
+        Err(influxftl::influx::InfluxError::NotRows)
+    }
+}
+
+#[test]
+fn public_fetch_drives_production_influx_scoped_and_bounded_sql_reads() -> TestResult {
+    let datastore: Arc<dyn Datastore> = Arc::new(influxftl::influx::InfluxDatastore::new(
+        Box::new(InfluxQueries),
+    ));
+    let token = codec()?.encode_read(&reader())?;
+    let response = exchange(
+        &configured()?,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7Btenant=south%7D&start=1&end=9&gskip=1&gcount=1&skip=1&step=2&timestep=2&count=2&sortmeta",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 200);
+    assert_eq!(
+        body(&response)?,
+        "8// cpu{.app=app,host=b,tenant=north} 80\n=6// 60\n",
+        "the real Influx adapter must apply authorization before pagination and bounded native thinning"
+    );
+    Ok(())
+}
+
+#[test]
+fn accumulated_text_and_raw_byte_limits_never_send_partial_data() -> TestResult {
+    let memory = MemoryDatastore::new();
+    let mut records = Vec::new();
+    for index in 0..100 {
+        let mut text = series(&format!("s{index:03}"), "north", 0);
+        text.set_value(
+            1,
+            NO_LOCATION,
+            NO_ELEVATION,
+            &Value::from("a".repeat(100_000)),
+            false,
+        );
+        records.push(text);
+    }
+    memory.update(&records)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "raw"] {
+        let response = exchange(
+            &configured()?,
+            Some(&datastore),
+            "GET",
+            &format!("?selector=~.*%7B%7D&end=1&count=1&gcount=100&format={format}"),
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&response, 413);
+        assert!(
+            body(&response)?.contains("response > 8 MiB"),
+            "aggregate bytes need their own bound: {response}"
+        );
+        assert!(
+            !body(&response)?.contains("s000{"),
+            "no partial series may be written"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Malformation {
+    ExtraSeries,
+    TooManyPoints,
+    NoProbePage,
+    ChangedMetadata,
+    WrongType,
+    EmptyProbes,
+    ProbeFailure,
+}
+
+#[derive(Debug)]
+struct MalformedStore {
+    mode: Malformation,
+    memory: MemoryDatastore,
+}
+
+impl Datastore for MalformedStore {
+    fn find(&self, selectors: &[Selector]) -> warpscript::Result<Vec<Metadata>> {
+        self.memory.find(selectors)
+    }
+    fn fetch(&self, request: &FetchRequest) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        self.memory.fetch(request)
+    }
+    fn update(&self, input: &[GeoTimeSerie]) -> warpscript::Result<()> {
+        self.memory.update(input)
+    }
+    fn update_metadata(&self, input: &[Metadata], delta: bool) -> warpscript::Result<()> {
+        self.memory.update_metadata(input, delta)
+    }
+    fn delete(&self, request: &DeleteRequest) -> warpscript::Result<Vec<Metadata>> {
+        self.memory.delete(request)
+    }
+    fn fetch_scoped(
+        &self,
+        request: &FetchRequest,
+        scope: &LabelScope,
+    ) -> warpscript::Result<Vec<GeoTimeSerie>> {
+        let mut found = self.memory.fetch_scoped(request, scope)?;
+        if request.value_type.is_some() {
+            match self.mode {
+                Malformation::NoProbePage => return Ok(Vec::new()),
+                Malformation::ChangedMetadata => {
+                    for result in &mut found {
+                        result.metadata.name = Some("private-concurrent-name".into());
+                    }
+                }
+                Malformation::WrongType => {
+                    for result in &mut found {
+                        result.values = warpscript::gts::Values::Double(vec![1.0]);
+                    }
+                }
+                Malformation::EmptyProbes => {
+                    for result in &mut found {
+                        result.ticks.clear();
+                        result.values = warpscript::gts::Values::Undefined;
+                    }
+                }
+                Malformation::ProbeFailure => {
+                    return Err(DatastoreError::Backend {
+                        operation: "FETCH",
+                        message: "private-probe-cause".into(),
+                    }
+                    .into());
+                }
+                Malformation::ExtraSeries | Malformation::TooManyPoints => (),
+            }
+        } else {
+            match self.mode {
+                Malformation::ExtraSeries => found.extend(found.clone()),
+                Malformation::TooManyPoints => {
+                    for result in &mut found {
+                        result.set_value(2, NO_LOCATION, NO_ELEVATION, &Value::Long(2), false);
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[test]
+fn malformed_backend_pages_and_probe_causes_fail_atomically_and_privately() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for mode in [
+        Malformation::ExtraSeries,
+        Malformation::TooManyPoints,
+        Malformation::NoProbePage,
+        Malformation::ChangedMetadata,
+        Malformation::WrongType,
+        Malformation::EmptyProbes,
+        Malformation::ProbeFailure,
+    ] {
+        let memory = MemoryDatastore::new();
+        memory.update(&[series("cpu", "north", 1)])?;
+        let datastore: Arc<dyn Datastore> = Arc::new(MalformedStore { mode, memory });
+        let response = exchange(
+            &configured()?,
+            Some(&datastore),
+            "GET",
+            "?selector=cpu%7B%7D&end=1&count=1",
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&response, 500);
+        assert!(
+            !response.contains("private-"),
+            "probe/backend details must stay private: {response}"
+        );
+        assert!(
+            !body(&response)?.contains("cpu{"),
+            "invalid pages cannot yield a partial success"
+        );
+    }
+    Ok(())
+}

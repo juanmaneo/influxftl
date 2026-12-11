@@ -30,6 +30,8 @@ use crate::host::valid_bearer_token;
 
 #[path = "data_api.rs"]
 mod data_api;
+#[path = "fetch_api.rs"]
+mod fetch_api;
 #[path = "update_api.rs"]
 mod update_api;
 
@@ -708,6 +710,13 @@ fn route(
             host_config,
         ));
     }
+    if target_path == "/api/v0/fetch" {
+        return Ok(fetch_api::response(
+            request,
+            datastore.as_deref(),
+            host_config,
+        ));
+    }
     if target_path == "/api/v0/find" {
         return Ok(data_api::response(
             request,
@@ -751,8 +760,8 @@ fn handle_configured(
             Ok(line) => {
                 let target = path_without_query(&line.path);
                 let is_update = update_api::is_target(target);
-                let suppress_body =
-                    line.method == "HEAD" && (target == "/api/v0/find" || is_update);
+                let suppress_body = line.method == "HEAD"
+                    && (matches!(target, "/api/v0/find" | "/api/v0/fetch") || is_update);
                 (
                     read_request(&mut reader, host_config, line),
                     suppress_body,

@@ -13,7 +13,7 @@ what scripts and data HTTP callers can rely on.
 | method            | used by                       | what it does                                                       |
 |-------------------|-------------------------------|--------------------------------------------------------------------|
 | `find`            | `FIND`, `FINDSETS`, `FINDSTATS`, `DELETE` | the metadata of the series a selector selects, by class then labels |
-| `fetch`           | `FETCH`, `FETCHLONG`…         | the datapoints of a `FetchRequest`, most recent first               |
+| `fetch`           | `FETCH`, `FETCHLONG`…, HTTP fetch         | the datapoints of a `FetchRequest`, most recent first               |
 | `update`          | `UPDATE`, HTTP update        | write datapoints (those at the same ticks are replaced)             |
 | `update_metadata` | `META`, `METADIFF`, HTTP update attributes | replace or change attributes; creates unknown series                |
 | `delete`          | `DELETE`                      | delete a range of ticks, or everything (series included)            |
@@ -33,7 +33,7 @@ contacting storage. Create a fresh principal per request; it is bound to that op
 its `find`/`fetch` methods enforce label-only scope through the backend's scoped methods, never
 an unscoped fallback. Those methods return owned, **unredacted** metadata. Record any original
 output structure needed by an encoding, then call `redact_metadata` before exposing it. Script
-FIND/FETCH and the HTTP metadata endpoint share this API; there are no separate HTTP policies.
+FIND/FETCH and the HTTP metadata/fetch endpoints share this API; there are no separate HTTP policies.
 
 `WritePrincipal::authorize(resolver, token, WriteOperation::Update/Meta/Delete)` validates a write
 token without inspecting input or contacting storage. `stamp` overrides caller labels with literal
@@ -165,6 +165,133 @@ encoding layers, pagination/overlap, form/query/header precedence, identity visi
 scope, private authentication/regex/backend failures, authentication-before-selector errors,
 empty pages without directory access, original label-block preservation, HEAD/CORS (including
 early rejections) and explicit refusals. This is source-verified compatibility, not a live Warp 10 or InfluxDB 3 oracle run.
+
+## HTTP `/api/v0/fetch`
+
+This is a **bounded, source-verified subset** of Warp 10 **3.5.0**
+[`EgressFetchHandler`](https://github.com/senx/warp10-platform/blob/3.5.0/warp10/src/main/java/io/warp10/continuum/egress/EgressFetchHandler.java),
+checked with `FETCH.computeTimeRange`, `GTSHelper.tickToString` / `encodeValue`, and the
+handler's `textDump`, `rawDump`, `jsonDump` and `wrapperDump`. It does not evaluate generated
+WarpScript: it uses `ReadPrincipal::authorize(..., ReadOperation::Fetch)`, real scoped
+`FetchRequest`s, the runtime time-range parser, native thinning, scalar serializers and encoder.
+It does not change script FETCH, FIND, HTTP FIND or UPDATE.
+
+### Request and authentication
+
+The exact path is `/api/v0/fetch`, without a trailing slash. Like the reference handler it
+accepts methods without a handler-level method restriction; use GET or POST. HEAD computes
+status/headers/content length but suppresses the body, including early framing/decoding errors
+once the request line is recognized. OPTIONS uses the server-wide preflight.
+Query parameters precede UTF-8 POST `application/x-www-form-urlencoded` body parameters;
+the first value wins. Form `%HH` / `+` decoding and the separate selector-component encoding
+layer are the same as FIND.
+
+**Unlike FIND, the first case-insensitive `X-Warp10-Token` header takes precedence over `token`,
+even when empty or invalid.** Query/form `token` is used only when the header is absent.
+Quasar configuration is mandatory (`403` without it), even for an empty page or no matching
+series. The shared principal validates integrity, read kind, expiry, startup token/application
+revocations, `.nofetch` and `.nofind` presence, identity/label scope and unsupported policies
+before inspecting fetch options/selectors or accessing storage. Malformed form/URL encoding
+can fail earlier. Exec bearer credentials, capabilities and legacy CAPADD tokens cannot authorize
+fetch. Unsupported Quasar policies remain fail-closed; no policies are silently downgraded.
+
+Scope is enforced by the backend before series pagination or datapoint reads. Positive token
+constraints match labels only; absence also checks attributes. Token constraints replace
+conflicting caller constraints; caller owner/producer/application selectors cannot forge scope.
+Owned metadata is redacted before serialization: `.owner` / `.producer` are hidden unless
+`.expose` is present, including `.expose=false`. Backend metadata is never mutated.
+
+### Supported options
+
+| Parameter | Contract |
+|---|---|
+| `selector` | Required nonempty whitespace-separated `class{labels}` selectors, at most 16, processed in request order. Separate reads, not a union or cross-selector snapshot. |
+| `start`, `end` | Inclusive microsecond ticks, numeric timestamp strings, runtime-supported ISO 8601 timestamps, or `now` (one clock sample). Reversed explicit endpoints are swapped by the shared parser. |
+| `stop`, `now` | Aliases for `end`. Any two of `end` / `stop` / `now` conflict, even if equal. The value `now` is distinct from the parameter name. |
+| `timespan` | Microseconds or unambiguous ISO 8601 duration. With `end`, start is `end-timespan+1`; with `start`, end is `start+timespan-1`. All three bounds conflict. Years/months are refused by the runtime parser. Numeric negative timespan aliases positive `count`; combining it with `count` or negating the minimum i64 is invalid. |
+| `count` | Most recent points **per series**, after skip/thinning; signed i64. End plus count starts at the beginning of time. Zero gives no points. Negative counts mean all points subject to server bounds, not an unbounded backend request. Without count a finite time range is required. |
+| `gskip`, `gcount` | One shared series skip/count budget across selectors. Negative values act as zero. Empty series still consume the series page, although they have no output. A nonpositive explicit `gcount` still validates parameters/selector syntax and authentication, but does not contact storage. |
+| `skip` | Most recent points to skip **before** thinning/count, per series. Negative acts as zero. |
+| `step` | At least 1; one in every `step` candidate points after skip. |
+| `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the last retained point, after step. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
+| `format` | Absent / `text`, `fulltext`, or `raw`. Unknown formats fail rather than falling back to text. |
+| `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
+
+Selectors can overlap. The handler preserves the reference's consecutive-metadata count budget:
+with explicit nonnegative count, an immediately repeated identical series does not get a fresh
+point budget. A repeat separated by another nonempty series can appear again. Each selector
+starts a new compact-text naming context. Ordering is the datastore's deterministic class/label
+order, **not** Warp 10's keyed directory ID ordering.
+
+### Output and explicit refusals
+
+- **Text:** `tick/location/elevation class{labels} value` on the first sample, then
+  `=tick/location/elevation value` while the series is unchanged. Optional attributes follow
+  labels. LF line endings; absent position components are empty. Strings use native quoted,
+  percent-encoded scalar serialization, booleans `T` / `F` and numeric values native rendering.
+- **Fulltext:** class/labels and optional attributes on every line, without `=` prefixes.
+- **Raw:** `base//count class{labels} OPB64-encoder` followed by CRLF. The production
+  `GtsEncoder` re-encodes returned points at base `0`; bytes need not equal an upstream store's
+  compression choices. This is encoder data, **not** a Thrift wrapper or executable source.
+- **JSON is refused (`400`)**: the reference emits `c`, `l`, `a`, `la`, `v` **and `i`**, a
+  randomly masked keyed labels ID. Current backends do not supply those keyed IDs. The handler
+  neither invents IDs nor silently returns the interpreter's different GTS JSON schema.
+- **Wrapper is refused (`400`)**: the reference requires signed fetch and emits wrapper ID,
+  SipHash MAC and OPB64 compact-Thrift. Fetch signing/PSK and keyed IDs are not implemented;
+  the native wrapper codec alone is insufficient. `X-Warp10-Fetch-Signature` is also refused.
+- `tsv`, `fulltsv`, `pack`, `null`, `dedup`, `sample`, `boundary.pre`, `boundary.post`,
+  `activeafter`, `quietafter`, `showerrors`, `attr.*`, `find.attr.*`, backend attribute headers,
+  accelerator options, `unpack`, packing options (`maxsize`, `suffix`, `chunksize`), `limit`,
+  unknown parameters and other formats are explicitly refused (`400`). Boundary/count and
+  per-format dedup semantics are not approximated. There is no split-fetch `/api/v0/sfetch`.
+
+Success is `200`; handler successes/errors include `Access-Control-Allow-Origin: *` and
+`X-Warp10-Timeunit: 1000000`. Missing/unconfigured/invalid/expired/revoked/wrong-kind/denied
+or unsupported-policy credentials give `403`. Bad options/selector syntax give `400`;
+resource limits give `413`; absent/failing storage, unsupported scoped backends, invalid backend
+pages and non-finite values give `500`. Typed authorization, parsing and backend causes remain
+internal. HTTP never prints credentials, policy/regex details, backend messages or source.
+Server-level framing/encoding failures retain the existing server error/header behavior.
+
+### Resource bounds and backend caveats
+
+- Maximum **16 selectors**, **100 selected series** (including empty/overlapping selections),
+  **1,000 output points per series**, **10,000 total output points** and **8 MiB response bytes**.
+- `gskip` is capped at **1,000**, point `skip` at **100,000**. Explicit count/gcount above their
+  maxima return `413`; absent/negative count or absent gcount use bounded sentinel reads to
+  detect overflow and refuse, **not** silently truncate. Explicit allowed counts/pages do
+  intentionally select a limited result.
+- Reads request one scoped series at a time. Skipped and series-overflow sentinel pages use
+  count/point-skip zero; selected series use an explicit bounded count. Thinning never asks
+  InfluxDB for an unlimited point query: backend step/timestep are disabled, then native
+  `thin_range` processes at most **10,000 candidates per series**, with one overflow sentinel.
+  If the requested result cannot be established within that budget, the entire request fails
+  `413`. All returned candidates, including sentinel points and type-probe samples, count toward a
+  **100,000 total candidate** budget. InfluxDB SQL limits also include the bounded point skip.
+- A conservative **8 MiB expanded-series accounting** check precedes metadata cloning/output
+  encoding, including threefold percent expansion, repeated fulltext metadata and per-point
+  overhead. It includes candidate values and metadata even when ultimately hidden or omitted,
+  so a request may be refused below the final byte limit. All doubles must be finite.
+- Output is buffered and all-or-error: no partial successful JSON/text, streaming iterator,
+  `# ERROR:` trailer, response compression or snapshot isolation. Paging may repeatedly scan
+  the directory. The trait returns owned vectors and does not bound backend directory scan
+  allocations, network response allocation, regex CPU, query execution or total wall time;
+  these HTTP limits are **not** a datastore-wide memory/CPU quota. Memory's internal range
+  scan and InfluxDB's schema/directory work retain their existing behavior.
+- The datastore trait returns **single-type GTS**, not Warp 10's heterogeneous decoder stream.
+  To avoid silently exposing its mixed-type coercions, each nonempty selected series is probed
+  with four bounded, scoped, typed reads (one sample each, before point skip/thinning). More
+  than one stored type anywhere in the requested time range returns **`400`**, even if an
+  explicit count/skip would otherwise isolate one type. Mismatched/missing probe pages fail
+  `500`, including concurrent directory changes. Thus mixed-type reads are explicitly unsupported,
+  not lossy successes. Type probes add backend work and do not create snapshot isolation.
+  InfluxDB retains its existing schema restrictions, timestamp range and storage limitations.
+  These caveats are not claims of full EgressFetchHandler compatibility.
+
+`crates/influxftl/tests/http_fetch.rs` exercises the public HTTP server over TCP, with Quasar
+credentials, Memory and backend simulators. This is source-verified support, not a live Warp 10
+or live InfluxDB conformance claim. No private tests, production test hooks, generated executable
+source or coverage exclusions are used.
 
 ## HTTP `POST /api/v0/update`
 
