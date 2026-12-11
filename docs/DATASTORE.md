@@ -449,6 +449,72 @@ check verifies ordered line protocol, stamped metadata and `accept_partial=false
 attribute replacement and private authentication failures on disposable Core. It reuses the
 `influxftl_it` database; this is not a live Warp 10 endpoint comparison.
 
+## HTTP `POST /api/v0/meta`
+
+A bounded port of Warp 10 **3.5.0** `StandaloneIngressHandler.handleMeta` /
+`Ingress.handleMeta`, `MetadataUtils`, `GTSHelper.parseLabels` and `WarpURLDecoder`.
+It parses literal metadata, never executable WarpScript. Both Memory and InfluxDB use
+`WritePrincipal::authorize(..., WriteOperation::Meta)` and the existing metadata-write API.
+
+Send UTF-8 lines with the first `X-Warp10-Token` header:
+
+```text
+cpu{host=web1}{unit=percent,description=CPU%20load}
+cpu{host=web2}{}
+```
+
+Each record **replaces** that exact series' attributes; `{}` clears them. Class names,
+label/attribute names and values use percent encoding, with literal `+` preserved. Duplicate
+entries use the last value. The shared parser retains the reference's `a=b=c` → `a=b` quirk.
+Empty lines and lines beginning with `#` are skipped; CR, LF and CRLF separate records.
+Token labels override input labels, then authenticated owner/producer/application are forced.
+Attributes cannot collide with labels or reserved identity fields. Backend-specific identity
+restrictions still apply, including InfluxDB's refusal of empty tag values.
+
+Authorization precedes body reading and gzip decoding, after valid HTTP framing. Quasar is
+mandatory, even for empty input. Missing, invalid, expired, revoked, wrong-kind and `.nometa`
+tokens, unconfigured authorization and unsupported token policies return `403`. Exec bearer
+credentials and capability tokens cannot authorize META. Query parameters are deliberately
+ignored, including `token` and `attributes`; only headers select credentials and attribute mode.
+
+- Exact path `/api/v0/meta`, method POST. Other methods return `405` with
+  `Allow: POST,OPTIONS`; HEAD suppresses the body, including recognized early refusals.
+  OPTIONS uses the existing public preflight. Responses carry CORS headers.
+- Gzip works through `Content-Encoding: gzip` or `Content-Type: application/gzip`,
+  including concatenated members. Wire and decompressed bodies are each limited to **8 MiB**.
+- At most **2,048 records**, **256 KiB per line**, and **8 MiB retained-metadata accounting**.
+  Each record charges 512 bytes plus class UTF-8 bytes, and 256 bytes plus key/value UTF-8
+  bytes per label/attribute, including stamped labels. These bounds do not cover backend
+  reads or serialization of already stored metadata.
+- Class names are limited to 1,024 UTF-16 code units; attributes to 8,192 combined name/value
+  units; labels to 2,048 units plus the reference's reserved-identity allowance.
+- The entire batch is validated before storage. A malformed suffix writes nothing. Repeated
+  identities preserve input order. Empty/comment-only input succeeds without a datastore.
+
+**Explicit refusals:** exact `X-Warp10-Attributes: delta` returns `400` before input or storage,
+even with `ingress.attributes.allowdelta=true`. Patch-only limits cannot bound merged state,
+repeated snapshot expansion or concurrent read/modify/write operations. Other values retain
+replacement mode, matching the reference. Empty-valued attributes are refused rather than
+silently converted to deletions; use `{}` to clear the entire map. The OPTIONS response does
+not advertise the unsupported attributes header.
+
+Configured plugins, activity indexing, metadata-size overrides, header aliases, disabled-meta,
+accelerator, Datalog and tenant-prefix policies are refused, including explicit false/empty
+settings. Other `X-Warp10-*` headers are refused. This is not full ingress policy parity.
+
+Success is `200` with an empty body. Malformed input/options return `400`, ingress-budget
+failures `413`, and absent/failing storage `500`. Framing/encoding retain their existing
+statuses. Typed failures stay internal; HTTP messages omit input lines, credentials, decoder
+and backend details. Once submitted, backend batches are **not transactional**: a failure can
+leave earlier writes committed. Metadata upserts can create unknown identities, unlike the
+reference directory's existing-series behavior. Concurrent metadata writes can still race.
+
+`crates/influxftl/tests/http_meta.rs` exercises public TCP and in-memory server APIs with real
+Quasar tokens, Memory, refusing backends and the production Influx HTTP transport. It checks
+identity isolation, replacement/clear order, encoding, gzip, authentication before input,
+framing, budgets and private failures. These are source-verified contracts and wire-level
+backend checks, not live Warp 10 endpoint comparisons or persisted-Core validation.
+
 ## InfluxDB 3
 
 ### Connecting

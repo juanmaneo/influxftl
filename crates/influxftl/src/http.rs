@@ -32,6 +32,8 @@ use crate::host::valid_bearer_token;
 mod data_api;
 #[path = "fetch_api.rs"]
 mod fetch_api;
+#[path = "meta_api.rs"]
+mod meta_api;
 #[path = "update_api.rs"]
 mod update_api;
 
@@ -251,6 +253,14 @@ fn read_request_head(
 
 /// Read and decode the body after the request head has been accepted.
 fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Request, ReadFailure> {
+    let body_limit = if meta_api::is_target(path_without_query(&head.path)) {
+        meta_api::MAX_BODY
+    } else {
+        MAX_BODY
+    };
+    if head.content_length > body_limit {
+        return Err(Rejection::BodyTooLarge.into());
+    }
     let mut request_body = vec![0; head.content_length];
     reader.read_exact(&mut request_body)?;
     let gzip_content_type = head
@@ -267,10 +277,10 @@ fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Requ
     let body = if gzip_content_type || gzip_content_encoding {
         let mut decoded = Vec::new();
         MultiGzDecoder::new(request_body.as_slice())
-            .take(MAX_BODY as u64 + 1)
+            .take(body_limit as u64 + 1)
             .read_to_end(&mut decoded)
             .map_err(ReadFailure::Gzip)?;
-        if decoded.len() > MAX_BODY {
+        if decoded.len() > body_limit {
             return Err(Rejection::BodyTooLarge.into());
         }
         decoded
@@ -290,6 +300,8 @@ fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Requ
 enum IncomingRequest {
     Options,
     Routed(Request),
+    Meta(Request, meta_api::PreparedMeta),
+    Answered(Response),
 }
 
 /// Authenticate execution requests from their head before reading or decoding the body.
@@ -322,6 +334,13 @@ fn read_request(
         return Ok(IncomingRequest::Options);
     }
     let target_path = path_without_query(&head.path);
+    if meta_api::is_target(target_path) {
+        return match meta_api::prepare(&head.method, &head.headers, host_config) {
+            Ok(prepared) => read_request_body(reader, head)
+                .map(|request| IncomingRequest::Meta(request, prepared)),
+            Err(source) => Ok(IncomingRequest::Answered(source.response())),
+        };
+    }
     if let Some(expected_token) = host_config.http_bearer_token()
         && is_exec_target(target_path)
         && !has_valid_bearer_credential(&head.headers, expected_token)
@@ -754,40 +773,50 @@ fn handle_configured(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> io::Result<()> {
-    let (request, head_only, update_target) = {
+    let (request, head_only, update_target, meta_target) = {
         let mut reader = BufReader::new(&mut *connection);
         match read_request_line(&mut reader) {
             Ok(line) => {
                 let target = path_without_query(&line.path);
                 let is_update = update_api::is_target(target);
+                let is_meta = meta_api::is_target(target);
                 let suppress_body = line.method == "HEAD"
-                    && (matches!(target, "/api/v0/find" | "/api/v0/fetch") || is_update);
+                    && (matches!(target, "/api/v0/find" | "/api/v0/fetch") || is_update || is_meta);
                 (
                     read_request(&mut reader, host_config, line),
                     suppress_body,
                     is_update,
+                    is_meta,
                 )
             }
-            Err(failure) => (Err(failure), false, false),
+            Err(failure) => (Err(failure), false, false, false),
         }
     };
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => {
-            if update_target {
+            if meta_target {
+                meta_api::rejection_response(&rejection)
+            } else if update_target {
                 update_api::rejection_response(&rejection)
             } else {
                 rejection_response(&rejection)
             }
         }
         Err(ReadFailure::Gzip(_)) => {
-            if update_target {
+            if meta_target {
+                meta_api::rejection_response(&Rejection::InvalidGzipBody)
+            } else if update_target {
                 update_api::rejection_response(&Rejection::InvalidGzipBody)
             } else {
                 rejection_response(&Rejection::InvalidGzipBody)
             }
         }
         Ok(IncomingRequest::Options) => options_response(),
+        Ok(IncomingRequest::Answered(response)) => response,
+        Ok(IncomingRequest::Meta(request, prepared)) => {
+            meta_api::response(&request, &prepared, datastore.as_deref())
+        }
         Ok(IncomingRequest::Routed(request)) => route(&request, datastore, host_config)
             .unwrap_or_else(|rejection| rejection_response(&rejection)),
     };
