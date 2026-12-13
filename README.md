@@ -1,3 +1,5 @@
+**⚠️ Work in progress.**
+
 # influxftl
 
 WarpScript for InfluxDB 3. It is a Rust port of WarpLib, the function library of [Warp 10](https://github.com/senx/warp10-platform). InfluxDB 3 Core replaces Warp 10's storage engine, which is not ported.
