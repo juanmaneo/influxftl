@@ -143,6 +143,7 @@ struct Options {
     selectors: Vec<Selector>,
     request: FetchRequest,
     format: Format,
+    dedup: bool,
     show_attributes: bool,
     sort_metadata: bool,
     explicit_series_count: bool,
@@ -155,8 +156,7 @@ impl Options {
             match name.as_str() {
                 "token" | "selector" | "start" | "stop" | "now" | "end" | "timespan" | "count"
                 | "gskip" | "gcount" | "skip" | "step" | "timestep" | "format" | "showattr"
-                | "sortmeta" => (),
-                "dedup" => return Err(FetchError::Unsupported("dedup")),
+                | "sortmeta" | "dedup" => (),
                 "sample" => return Err(FetchError::Unsupported("sample")),
                 "boundary.pre" | "boundary.post" => {
                     return Err(FetchError::Unsupported("boundary points"));
@@ -308,6 +308,7 @@ impl Options {
                 series_count,
             },
             format,
+            dedup: values.contains_key("dedup"),
             show_attributes: values.contains_key("showattr"),
             sort_metadata: values.contains_key("sortmeta"),
             explicit_series_count: values.contains_key("gcount"),
@@ -454,13 +455,12 @@ fn require_single_type(
     let mut found_type = None;
     for value_type in [Type::Long, Type::Double, Type::Boolean, Type::String] {
         probe.value_type = Some(value_type);
-        let mut found = principal
+        let found = principal
             .fetch(datastore, &mut probe)
             .map_err(FetchError::Fetch)?;
-        if found.len() != 1 {
+        let [sample] = found.as_slice() else {
             return Err(FetchError::BackendPage);
-        }
-        let sample = found.pop().ok_or(FetchError::BackendPage)?;
+        };
         if sample.metadata != *metadata || sample.size() > 1 {
             return Err(FetchError::BackendPage);
         }
@@ -501,10 +501,30 @@ fn selected_points(
     selected
 }
 
+/// Egress textDump / GTSDecoder.dedup compare adjacent tuples, ignoring timestamps.
+/// Keep the first point, changes, and the final point (not the end of every run).
+fn deduplicate(series: &GeoTimeSerie) -> GeoTimeSerie {
+    selected_points(
+        series,
+        (0..series.size()).filter(|&index| {
+            if index == 0 || index + 1 == series.size() {
+                return true;
+            }
+            if series.location_at(index) != series.location_at(index - 1)
+                || series.elevation_at(index) != series.elevation_at(index - 1)
+            {
+                return true;
+            }
+            // Value equality implements Java equals, including distinct signed zeros.
+            series.value_at(index - 1) != series.value_at(index)
+        }),
+    )
+}
+
 fn thin(series: &GeoTimeSerie, request: &FetchRequest) -> Result<GeoTimeSerie, FetchError> {
     let mut thinning = request.clone();
     thinning.skip = 0; // The bounded backend request has already skipped these points.
-    let candidate_limit = usize::try_from(MAX_CANDIDATES).map_err(|_| FetchError::BackendPage)?;
+    let candidate_limit = MAX_CANDIDATES as usize;
     let indices = thin_range(
         series
             .ticks
@@ -515,7 +535,8 @@ fn thin(series: &GeoTimeSerie, request: &FetchRequest) -> Result<GeoTimeSerie, F
             .map(|(index, tick)| (tick, index)),
         &thinning,
     );
-    let selected_count = i64::try_from(indices.len()).map_err(|_| FetchError::BackendPage)?;
+    // At most MAX_CANDIDATES (10000) indices can be selected, so this conversion is exact.
+    let selected_count = indices.len() as i64;
     if series.size() > candidate_limit && request.count.is_none_or(|limit| selected_count < limit) {
         return Err(FetchError::Limit("thinning candidates > 10000 per series"));
     }
@@ -606,12 +627,15 @@ fn fetch(
             let Some(mut series) = found.pop() else {
                 break;
             };
-            let returned_count =
-                i64::try_from(series.size()).map_err(|_| FetchError::BackendPage)?;
-            if page.count.is_some_and(|limit| returned_count > limit) {
+            let returned_count = series.size();
+            // Every page has a nonnegative count <= 10001. Check it before narrowing.
+            if page
+                .count
+                .is_some_and(|limit| returned_count > limit as usize)
+            {
                 return Err(FetchError::BackendPage);
             }
-            total_candidates += returned_count;
+            total_candidates += returned_count as i64;
             if total_candidates > MAX_TOTAL_CANDIDATES {
                 return Err(FetchError::Limit("total candidates > 100000"));
             }
@@ -642,9 +666,7 @@ fn fetch(
             if needs_thinning {
                 series = thin(&series, &options.request)?;
             }
-            let selected_count =
-                i64::try_from(series.size()).map_err(|_| FetchError::BackendPage)?;
-            if !options.explicit_point_count && selected_count > MAX_POINTS {
+            if !options.explicit_point_count && series.size() > MAX_POINTS as usize {
                 return Err(FetchError::Limit("series points > 1000; specify count"));
             }
             if series.size() == 0 {
@@ -656,23 +678,47 @@ fn fetch(
                 previous_count = 0;
                 display_name = true;
             }
+            let raw_dedup = options.dedup && matches!(options.format, Format::Raw);
+            if raw_dedup {
+                // rawDump deduplicates each decoder before enforcing its carried count.
+                // Charge the whole input to the work cap, not just the retained points.
+                total_points += series.size();
+                series = deduplicate(&series);
+            }
             if let Some(limit) = options
                 .request
                 .count
                 .filter(|_| options.explicit_point_count)
             {
-                let allowed = usize::try_from((limit - previous_count).max(0))
-                    .map_err(|_| FetchError::BackendPage)?;
+                // limit <= 1000 and previous_count >= 0, so allowed fits in usize.
+                let allowed = (limit - previous_count).max(0) as usize;
+                if options.dedup && !raw_dedup && allowed == 0 {
+                    // textDump's zero-budget tail flush emits a synthetic null at tick 0.
+                    // A scalar GTS cannot represent that decoder artifact losslessly.
+                    return Err(FetchError::Unsupported(
+                        "dedup with exhausted text count across consecutive metadata",
+                    ));
+                }
                 if series.size() > allowed {
-                    series = selected_points(&series, 0..allowed);
+                    // rawDump has already called next() before its shrinking loop calls
+                    // next() again, so a shortened raw decoder starts at its second point.
+                    let start = usize::from(raw_dedup);
+                    series = selected_points(&series, start..start + allowed);
                 }
             }
-            previous_count += i64::try_from(series.size()).map_err(|_| FetchError::BackendPage)?;
-            total_points += series.size();
+            // The page and selection caps above bound this length to at most 1000.
+            previous_count += series.size() as i64;
+            if !raw_dedup {
+                total_points += series.size();
+            }
             if total_points > MAX_TOTAL_POINTS {
                 return Err(FetchError::Limit("total points > 10000"));
             }
             previous = Some(series.metadata.clone());
+            if options.dedup && !raw_dedup {
+                // text/fulltext count decoded input points, including suppressed duplicates.
+                series = deduplicate(&series);
+            }
             principal.redact_metadata(&mut series.metadata);
             render(&series, &options, &mut output, &mut display_name)?;
         }

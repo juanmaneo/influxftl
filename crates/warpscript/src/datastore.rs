@@ -101,6 +101,85 @@ pub struct DeleteRequest {
     pub range: Option<(i64, i64)>,
 }
 
+/// Limits on an authorized deletion's complete selection, before redaction or mutation.
+///
+/// The byte budget conservatively charges three bytes per UTF-8 input byte plus record/entry
+/// overhead and punctuation for both metadata blocks and CRLF. Hidden identities and the
+/// non-rendered source field also count. This is logical accounting, not allocator capacity.
+/// Directory selection work
+/// and allocation are not bounded by these limits; backends may materialize their directory.
+#[derive(Clone, Copy, Debug)]
+pub struct DeleteLimits {
+    /// Maximum number of selected series, including series with no points in the range.
+    pub max_series: usize,
+    /// Maximum conservatively percent-encoded metadata bytes.
+    pub max_metadata_bytes: usize,
+}
+
+/// Failures of bounded deletion, kept separate from script DELETE's legacy contract.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedDeleteError {
+    /// Too many series would be selected.
+    #[error("delete series limit exceeded")]
+    SeriesLimit,
+    /// Metadata or its encoded output would exceed the budget.
+    #[error("delete metadata limit exceeded")]
+    MetadataLimit,
+    /// A backend returned metadata without a nonempty class name.
+    #[error("invalid delete metadata")]
+    InvalidMetadata,
+    /// Inclusive bounds were reversed.
+    #[error("invalid delete range")]
+    InvalidRange,
+    /// Authorization, selector evaluation or backend failure; never expose this cause over HTTP.
+    #[error("bounded delete failed")]
+    Datastore(#[from] Error),
+}
+
+impl DeleteLimits {
+    /// Check a complete selection without modifying it or redacting private metadata.
+    pub fn check(&self, metadata: &[Metadata]) -> std::result::Result<(), BoundedDeleteError> {
+        self.check_iter(metadata.iter())
+    }
+
+    fn check_iter<'a>(
+        &self,
+        metadata: impl IntoIterator<Item = &'a Metadata>,
+    ) -> std::result::Result<(), BoundedDeleteError> {
+        let mut bytes = 0_usize;
+        for (index, metadata) in metadata.into_iter().enumerate() {
+            if index >= self.max_series {
+                return Err(BoundedDeleteError::SeriesLimit);
+            }
+            let name = metadata
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .ok_or(BoundedDeleteError::InvalidMetadata)?;
+            // Four braces and CRLF; two bytes per entry cover '=' plus a comma.
+            bytes = bytes
+                .saturating_add(6 + std::mem::size_of::<Metadata>())
+                .saturating_add(name.len().saturating_mul(3))
+                .saturating_add(
+                    metadata
+                        .source
+                        .as_ref()
+                        .map_or(0, |source| source.len().saturating_mul(3)),
+                );
+            for (name, value) in metadata.labels.iter().chain(&metadata.attributes) {
+                bytes = bytes
+                    .saturating_add(2 + std::mem::size_of::<(String, String)>())
+                    .saturating_add(name.len().saturating_mul(3))
+                    .saturating_add(value.len().saturating_mul(3));
+            }
+            if bytes > self.max_metadata_bytes {
+                return Err(BoundedDeleteError::MetadataLimit);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The storage the datastore functions work on. A datastore is shared by the scripts that run
 /// at the same time, hence `Send` and `Sync`; the series it returns belong to the script.
 pub trait Datastore: std::fmt::Debug + Send + Sync {
@@ -177,6 +256,21 @@ pub trait Datastore: std::fmt::Debug + Send + Sync {
         _scope: &LabelScope,
     ) -> Result<Vec<Metadata>> {
         Err(AuthorizationError::UnsupportedBackend("DELETE").into())
+    }
+
+    /// Select under label-only scope, check the complete unredacted selection with `limits`,
+    /// then mutate and return EXACTLY that selection. All checks and mutation must share a
+    /// lock/transaction or equivalent snapshot guarantee; a lookup followed by selector-based
+    /// deletion is not sufficient. Errors from validation/limits must leave all data unchanged.
+    /// Ranged deletes retain metadata even for the full integer domain. No unscoped fallback.
+    /// Backends unable to guarantee this contract (including table drops) must refuse.
+    fn delete_scoped_bounded(
+        &self,
+        _request: &DeleteRequest,
+        _scope: &LabelScope,
+        _limits: DeleteLimits,
+    ) -> std::result::Result<Vec<Metadata>, BoundedDeleteError> {
+        Err(Error::from(AuthorizationError::UnsupportedBackend("bounded DELETE")).into())
     }
 }
 
@@ -514,16 +608,20 @@ impl MemoryDatastore {
             .iter()
             .map(|&index| stored[index].metadata.clone())
             .collect();
-        match request.range {
+        Self::remove_selected(&mut stored, &selected, request.range);
+        Ok(deleted)
+    }
+
+    fn remove_selected(stored: &mut Vec<Stored>, selected: &[usize], range: Option<(i64, i64)>) {
+        match range {
             Some((start, end)) => {
-                for index in selected {
+                for &index in selected {
                     stored[index]
                         .points
                         .retain(|tick, _| *tick < start || *tick > end);
                 }
             }
             None => {
-                // Everything goes, the series too.
                 let mut position = 0;
                 stored.retain(|_| {
                     let doomed = selected.contains(&position);
@@ -532,7 +630,6 @@ impl MemoryDatastore {
                 });
             }
         }
-        Ok(deleted)
     }
 }
 
@@ -571,6 +668,27 @@ impl Datastore for MemoryDatastore {
 
     fn delete_scoped(&self, request: &DeleteRequest, scope: &LabelScope) -> Result<Vec<Metadata>> {
         self.delete_with_scope(request, Some(scope))
+    }
+
+    fn delete_scoped_bounded(
+        &self,
+        request: &DeleteRequest,
+        scope: &LabelScope,
+        limits: DeleteLimits,
+    ) -> std::result::Result<Vec<Metadata>, BoundedDeleteError> {
+        if request.range.is_some_and(|(start, end)| start > end) {
+            return Err(BoundedDeleteError::InvalidRange);
+        }
+        let mut stored = self.lock();
+        let selected = Self::selected(&stored, &request.selectors, Some(scope))?;
+        limits.check_iter(selected.iter().map(|&index| &stored[index].metadata))?;
+        let metadata = selected
+            .iter()
+            .map(|&index| stored[index].metadata.clone())
+            .collect();
+        // No fallible operation or second selection after validation, while still holding the lock.
+        Self::remove_selected(&mut stored, &selected, request.range);
+        Ok(metadata)
     }
 }
 

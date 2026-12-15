@@ -30,6 +30,8 @@ use crate::host::valid_bearer_token;
 
 #[path = "data_api.rs"]
 mod data_api;
+#[path = "delete_api.rs"]
+mod delete_api;
 #[path = "fetch_api.rs"]
 mod fetch_api;
 #[path = "meta_api.rs"]
@@ -255,6 +257,8 @@ fn read_request_head(
 fn read_request_body(reader: &mut dyn BufRead, head: RequestHead) -> Result<Request, ReadFailure> {
     let body_limit = if meta_api::is_target(path_without_query(&head.path)) {
         meta_api::MAX_BODY
+    } else if delete_api::is_target(path_without_query(&head.path)) {
+        delete_api::MAX_BODY
     } else {
         MAX_BODY
     };
@@ -301,6 +305,7 @@ enum IncomingRequest {
     Options,
     Routed(Request),
     Meta(Request, meta_api::PreparedMeta),
+    Delete(Request, delete_api::PreparedDelete),
     Answered(Response),
 }
 
@@ -334,6 +339,13 @@ fn read_request(
         return Ok(IncomingRequest::Options);
     }
     let target_path = path_without_query(&head.path);
+    if delete_api::is_target(target_path) {
+        return match delete_api::prepare(&head.method, &head.headers, host_config) {
+            Ok(prepared) => read_request_body(reader, head)
+                .map(|request| IncomingRequest::Delete(request, prepared)),
+            Err(source) => Ok(IncomingRequest::Answered(source.response())),
+        };
+    }
     if meta_api::is_target(target_path) {
         return match meta_api::prepare(&head.method, &head.headers, host_config) {
             Ok(prepared) => read_request_body(reader, head)
@@ -773,29 +785,35 @@ fn handle_configured(
     datastore: Option<Arc<dyn Datastore>>,
     host_config: &HostConfig,
 ) -> io::Result<()> {
-    let (request, head_only, update_target, meta_target) = {
+    let (request, head_only, update_target, meta_target, delete_target) = {
         let mut reader = BufReader::new(&mut *connection);
         match read_request_line(&mut reader) {
             Ok(line) => {
                 let target = path_without_query(&line.path);
                 let is_update = update_api::is_target(target);
                 let is_meta = meta_api::is_target(target);
+                let is_delete = delete_api::is_target(target);
                 let suppress_body = line.method == "HEAD"
-                    && (matches!(target, "/api/v0/find" | "/api/v0/fetch") || is_update || is_meta);
+                    && (matches!(target, "/api/v0/find" | "/api/v0/fetch" | "/api/v0/delete")
+                        || is_update
+                        || is_meta);
                 (
                     read_request(&mut reader, host_config, line),
                     suppress_body,
                     is_update,
                     is_meta,
+                    is_delete,
                 )
             }
-            Err(failure) => (Err(failure), false, false, false),
+            Err(failure) => (Err(failure), false, false, false, false),
         }
     };
     let response = match request {
         Err(ReadFailure::Io(err)) => return Err(err),
         Err(ReadFailure::Rejected(rejection)) => {
-            if meta_target {
+            if delete_target {
+                delete_api::rejection_response(&rejection)
+            } else if meta_target {
                 meta_api::rejection_response(&rejection)
             } else if update_target {
                 update_api::rejection_response(&rejection)
@@ -804,7 +822,9 @@ fn handle_configured(
             }
         }
         Err(ReadFailure::Gzip(_)) => {
-            if meta_target {
+            if delete_target {
+                delete_api::rejection_response(&Rejection::InvalidGzipBody)
+            } else if meta_target {
                 meta_api::rejection_response(&Rejection::InvalidGzipBody)
             } else if update_target {
                 update_api::rejection_response(&Rejection::InvalidGzipBody)
@@ -816,6 +836,9 @@ fn handle_configured(
         Ok(IncomingRequest::Answered(response)) => response,
         Ok(IncomingRequest::Meta(request, prepared)) => {
             meta_api::response(&request, &prepared, datastore.as_deref())
+        }
+        Ok(IncomingRequest::Delete(request, prepared)) => {
+            delete_api::response(&request, &prepared, datastore.as_deref())
         }
         Ok(IncomingRequest::Routed(request)) => route(&request, datastore, host_config)
             .unwrap_or_else(|rejection| rejection_response(&rejection)),

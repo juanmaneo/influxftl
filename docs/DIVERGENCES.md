@@ -1621,3 +1621,34 @@ Processing's fonts.
 - **Warnings.** The port prints only the two warnings above. Processing prints other messages in
   some cases, such as the `Problem with createFont` message at huge sizes, which are not
   reproduced.
+
+## 45. Bounded HTTP FETCH deduplication and DELETE
+
+The full supported contracts, refusals and resource bounds are in
+[`DATASTORE.md`](DATASTORE.md#http-apiv0fetch). These source-backed implementations have public
+Rust integration tests, not fresh live Warp 10 endpoint proof.
+
+- HTTP FETCH accepts presence-based `dedup` for text/fulltext/raw, never refilling removed points.
+  It reproduces per-format count order, adjacent tuple comparison and final-point preservation.
+  A nonempty consecutive text/fulltext decoder with no remaining count is refused: the reference
+  emits a synthetic tick-zero/null tail in this case, outside the scalar result model. Physical
+  storage decoder chunk boundaries are not reproduced. Existing mixed-type/binary/decimal value
+  and unsupported-format refusals remain. Bounds charge suppressed inputs, so dedup cannot rescue
+  an otherwise over-budget request. Raw keeps the native encoder's signed-zero compression.
+- HTTP DELETE requires configured Quasar and only the token header authorizes it; its private
+  errors use 403/400/413/500 rather than the reference's mostly 500 auth/parameter errors. Only
+  GET/POST/HEAD and the existing OPTIONS preflight are accepted, whereas the source handler
+  itself has no method whitelist. **GET and HEAD can mutate**, matching the source; HEAD only
+  suppresses output. `dryrun=false` still means preview and `deleteall=false` still confirms
+  whole-series deletion, because both flags use presence semantics.
+- Destructive DELETE is available only to backends implementing the atomic bounded scoped
+  operation (currently Memory). InfluxDB table drops remain refused rather than risking other
+  tenants; scoped previews are supported. Limits of 100 series and 8 MiB conservative metadata
+  accounting apply to the entire unredacted selection before mutation. Directory work/allocation
+  and datapoint-processing time are not bounded by these limits. Ranged deletes retain metadata,
+  even over the full integer domain. Results use backend lexical order, not keyed directory IDs.
+- DELETE refuses selector-like/empty token labels/application values rather than silently treating
+  the reference's token selectors as literals. Its positive token constraints cannot be supplied
+  by attributes. Unsupported scopes, metadata-only/activity/accelerator modes, header aliases,
+  plugins and operational policies remain refused. Global identity exposure and non-microsecond
+  time units are not implemented. See the [DELETE contract](DATASTORE.md#http-apiv0delete).

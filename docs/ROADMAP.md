@@ -2,13 +2,15 @@
 
 Goal: existing Warp 10 clients and WarpScript programs run unchanged against influxftl, with InfluxDB 3 Core as storage. Registered function names alone do not establish compatibility.
 
-Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains one later commit; additions from that revision need separate conformance cases. Last updated: 2026-12-11.
+Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains one later commit; additions from that revision need separate conformance cases. Last updated: 2026-12-15.
 
 ## Implemented
 
 - WarpScript runtime with 2193 registered names; behavioral gaps remain.
-- HTTP execution, metadata lookup (`/api/v0/find`), text ingress (`/api/v0/update`), bounded reads (`/api/v0/fetch`), metadata replacement (`/api/v0/meta`), check/health, and OPTIONS. FIND has four output formats. UPDATE supports scalar text, continuations, gzip, numeric timeshift and opt-in attributes, with explicit resource bounds.
+- HTTP execution, metadata lookup (`/api/v0/find`), text ingress (`/api/v0/update`), bounded reads (`/api/v0/fetch`), metadata replacement (`/api/v0/meta`), bounded deletion (`/api/v0/delete`), check/health, and OPTIONS. FIND has four output formats. UPDATE supports scalar text, continuations, gzip, numeric timeshift and opt-in attributes, with explicit resource bounds.
 - Committed HTTP FETCH (through `0c783b3`) supports scoped Quasar reads, inclusive time ranges, counts/pagination, skip/timestep/step thinning, and text/fulltext/raw output. Selector, series, point, candidate and response-byte limits fail closed. JSON/wrapper, mixed stored types within the requested range, and other unsupported options are explicitly refused; this is not full FETCH compatibility.
+- HTTP FETCH additionally supports presence-based `dedup` for text/fulltext/raw, including per-format count order, adjacent tuple equality, final-point preservation and bounded work. Exhausted consecutive text decoders requiring a synthetic null record are explicitly refused. Physical decoder chunking remains outside the GTS API; live endpoint proof is still required.
+- HTTP DELETE supports header-only Quasar write authentication, inclusive numeric/ISO ranges, presence-based dry-run/deleteall, redacted metadata output and 100-series/8 MiB conservative budgets. Memory validates the same scoped selection before mutation under one lock; third-party backends must implement the new default-refusing bounded contract. Influx destructive deletion stays refused. GET/POST/HEAD can mutate; HEAD is not a dry-run.
 - HTTP META supports literal metadata, replacement/clear order, stamped write identities and gzip with explicit body/record/buffer bounds. Full replacements preserve empty strings; delta HTTP is refused and backend writes are not transactional.
 - Quasar read/write token codec, expiry, application/token revocation snapshots and configured capability grants. Configured datastore functions enforce read/write principals, stamped write identities and scoped reads. Unsupported policies fail closed.
 - Memory storage and an InfluxDB 3 adapter. Encoder updates preserve same-tick input order. Core writes explicitly disable partial line acceptance. FETCH preserves exact buckets at nanosecond-domain edges; metadata writes read one latest snapshot per exact identity instead of class-wide history.
@@ -19,7 +21,7 @@ These are bounded implementations, not a finished drop-in replacement. Without Q
 
 ## Remaining work, in order
 
-1. **Complete data endpoints.** Extend bounded HTTP FETCH beyond its explicit refusals; port `sfetch`, `delete` and `splits`, then close explicit FIND/UPDATE/META refusals. Match methods, parameter/header precedence, gzip, text/fulltext/JSON/raw/wrapper output, statuses and limits. Compare with the 3.5.0 oracle, not only the Rust implementation.
+1. **Complete data endpoints.** Extend bounded HTTP FETCH beyond its explicit refusals; port `sfetch` and `splits`, finish DELETE's backend/policy parity, then close explicit FIND/UPDATE/META refusals. Match methods, parameter/header precedence, gzip, text/fulltext/JSON/raw/wrapper output, statuses and limits. Compare with the 3.5.0 oracle, not only the Rust implementation.
 2. **Complete token and policy enforcement.** Add safe revocation refresh, host banned/default attributes, token hooks/scopes/time/count limits, MetaSet authorization and other currently refused policies. Keep capability and endpoint credentials separate from data credentials. Cover every alternate read/write path.
 3. **Finish storage semantics.** Verify persisted/compacted Core history, schema evolution and retries. Implement range and partial-series deletion without crossing tenant boundaries. Address unsupported labels/timestamps, metadata races, byte-sized batches, 429/5xx handling and read-query scaling. Do not infer persisted behavior from fresh in-memory buffers.
 4. **Close WarpScript gaps.** Replace remaining stubs and partial behavior, support refused datastore parameters and configurable time units, and compare ordering, numeric edge cases and errors against the oracle. Keep per-function status honest.
@@ -29,7 +31,20 @@ These are bounded implementations, not a finished drop-in replacement. Without Q
 
 ## Validation status
 
-The latest completed full `cargo xtask dev-check`, including bounded FETCH and META, passed audit, compilation, formatting, Clippy and tests, then failed the unchanged **100% per-file coverage** requirement in **31 files**. No green release gate is claimed. A separate Kani run passed **336 checks across 12 harnesses**. A later rerun after the empty-attribute fix exceeded its 120-second command deadline, so it is not recorded as a pass. Those harnesses do not prove the HTTP endpoints.
+On 2026-12-15, the DELETE/dedup increment passed the full offline all-feature workspace test
+suite (2,601 tests/doctests), formatting, all-target/all-feature checks and strict Clippy, cached
+offline dependency security checks, and Kani (336 checks, 12 harnesses). Focused public tests
+include 35 HTTP FETCH, 24 HTTP DELETE and 9 DELETE-principal/backend tests; HTTP DELETE also
+passed ten consecutive full-target runs. Offline security checks do not refresh the advisory database.
+The follow-up `cargo xtask coverage` still fails the unchanged 100% per-file gate in **30 files**.
+`delete_api.rs`, `fetch_api.rs` and `datastore_auth.rs` have 100% lines/regions/functions;
+`datastore.rs` has 100% lines/functions and 99.87% regions. Reports are in
+`target/coverage/html/index.html`. No green release gate is claimed.
+The documented Warp 10 and Core loopback endpoints were unreachable, and rootless Podman commands
+timed out, so no new live endpoint or persisted-storage proof is claimed. Existing containers and
+unrelated untracked work were preserved.
+
+The previous full `cargo xtask dev-check` recorded on 2026-12-11, including bounded FETCH and META, passed audit, compilation, formatting, Clippy and tests, then failed the unchanged **100% per-file coverage** requirement in **31 files**. No green release gate is claimed. A separate Kani run passed **336 checks across 12 harnesses**. A later rerun after the empty-attribute fix exceeded its 120-second command deadline, so it is not recorded as a pass. Those harnesses do not prove the HTTP endpoints.
 
 On 2026-12-11, `INFLUXFTL_TEST_INFLUXDB3_URL=http://127.0.0.1:18181 cargo test -p influxftl --test influxdb3 -- --nocapture --test-threads=1` passed **9/9 tests** against the existing disposable `influxftl-core-compat-20261211`, using only `influxftl_it`. Coverage includes scalar same-tick replacement, encoded strings, stamped identities and attribute replacement, independent read-token scope, private authentication failures, homogeneous HTTP FETCH formats/ranges/counts, mixed-type refusal, and HTTP META empty-string preservation/clearing without changing datapoints. The test target also passed `cargo check`, strict Clippy and a file-scoped formatting check; existing vendored `rstar` lifetime warnings remain. These are live Core checks, not Warp 10 oracle or restart/compaction validation.
 

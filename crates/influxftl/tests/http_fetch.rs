@@ -178,6 +178,498 @@ fn fetch(parameters: &str, token: &str) -> Result<String, Box<dyn Error>> {
     )
 }
 
+fn fetch_from(
+    datastore: &Arc<dyn Datastore>,
+    parameters: &str,
+    token: &str,
+) -> Result<String, Box<dyn Error>> {
+    exchange(
+        &configured()?,
+        Some(datastore),
+        "GET",
+        &format!("?{parameters}"),
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )
+}
+
+fn valued_series(name: &str, values_newest_first: &[Value]) -> GeoTimeSerie {
+    let mut result = series(name, "north", 0);
+    for (tick, value) in (1..).zip(values_newest_first.iter().rev()) {
+        result.set_value(tick, NO_LOCATION, NO_ELEVATION, value, false);
+    }
+    result
+}
+
+type DecodedPoint = (i64, i64, i64, Value);
+
+fn raw_points(response: &str) -> Result<Vec<DecodedPoint>, Box<dyn Error>> {
+    let mut points = Vec::new();
+    for line in body(response)?.lines() {
+        let fields: Vec<_> = line.split(' ').collect();
+        let encoded = fields.get(2).ok_or(TestError::MissingEncoder)?;
+        let mut decoder = GtsDecoder::new(0, opb64_decode(encoded)?.into());
+        let mut count = 0;
+        while decoder.next()? {
+            points.push((
+                decoder.timestamp(),
+                decoder.location(),
+                decoder.elevation(),
+                decoder.binary_value().to_value(),
+            ));
+            count += 1;
+        }
+        assert_eq!(fields.first(), Some(&format!("0//{count}").as_str()));
+    }
+    Ok(points)
+}
+
+fn response_ticks(response: &str, format: &str) -> Result<Vec<i64>, Box<dyn Error>> {
+    if format == "raw" {
+        return Ok(raw_points(response)?
+            .into_iter()
+            .map(|point| point.0)
+            .collect());
+    }
+    body(response)?
+        .lines()
+        .map(|line| {
+            let tick = line.split('/').next().ok_or(TestError::MissingBody)?;
+            Ok(tick.trim_start_matches('=').parse()?)
+        })
+        .collect()
+}
+
+#[test]
+fn dedup_is_presence_based_in_query_and_form_for_all_supported_formats() -> TestResult {
+    let memory = MemoryDatastore::new();
+    memory.update(&[valued_series("cpu", &[const { Value::Long(7) }; 4])])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "fulltext", "raw"] {
+        let query = format!("selector=cpu%7B%7D&start=1&end=4&format={format}");
+        let unchanged = fetch_from(&datastore, &query, &token)?;
+        status(&unchanged, 200);
+        assert_eq!(response_ticks(&unchanged, format)?, [4, 3, 2, 1]);
+        for parameter in [
+            "dedup",
+            "dedup=",
+            "dedup=false",
+            "dedup=0",
+            "dedup=anything",
+        ] {
+            let response = fetch_from(&datastore, &format!("{query}&{parameter}"), &token)?;
+            status(&response, 200);
+            assert_eq!(response_ticks(&response, format)?, [4, 1], "{parameter}");
+        }
+        let posted = exchange(
+            &configured()?,
+            Some(&datastore),
+            "POST",
+            &format!("?{query}"),
+            &format!(
+                "X-Warp10-Token: {token}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            ),
+            b"dedup=false",
+        )?;
+        status(&posted, 200);
+        assert_eq!(response_ticks(&posted, format)?, [4, 1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_compares_adjacent_scalar_values_and_only_preserves_the_global_tail() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for (first, second, first_text, second_text) in [
+        (
+            Value::Long(i64::MAX),
+            Value::Long(i64::MAX - 1),
+            "9223372036854775807",
+            "9223372036854775806",
+        ),
+        (Value::Double(1.25), Value::Double(2.5), "1.25", "2.5"),
+        (Value::Boolean(true), Value::Boolean(false), "T", "F"),
+        (
+            Value::from("' DROP é + %\n"),
+            Value::from("other"),
+            "'%27%20DROP%20%C3%A9%20%2B%20%25%0A'",
+            "'other'",
+        ),
+    ] {
+        let values = [
+            first.clone(),
+            first.clone(),
+            first.clone(),
+            second.clone(),
+            second.clone(),
+            first.clone(),
+            first.clone(),
+            first.clone(),
+        ];
+        let memory = MemoryDatastore::new();
+        memory.update(&[valued_series("cpu", &values)])?;
+        let datastore: Arc<dyn Datastore> = Arc::new(memory);
+        for format in ["text", "fulltext", "raw"] {
+            let response = fetch_from(
+                &datastore,
+                &format!("selector=cpu%7B%7D&start=1&end=8&dedup&sortmeta&format={format}"),
+                &token,
+            )?;
+            status(&response, 200);
+            assert_eq!(response_ticks(&response, format)?, [8, 5, 3, 1]);
+            if format == "raw" {
+                let decoded: Vec<_> = raw_points(&response)?
+                    .into_iter()
+                    .map(|point| point.3)
+                    .collect();
+                assert_eq!(
+                    decoded,
+                    [first.clone(), second.clone(), first.clone(), first.clone()]
+                );
+            } else {
+                let mut expected = String::new();
+                for (index, (tick, value)) in [
+                    (8, first_text),
+                    (5, second_text),
+                    (3, first_text),
+                    (1, first_text),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if index == 0 || format == "fulltext" {
+                        expected
+                            .push_str(&format!("{tick}// cpu{{.app=app,tenant=north}} {value}\n"));
+                    } else {
+                        expected.push_str(&format!("={tick}// {value}\n"));
+                    }
+                }
+                assert_eq!(body(&response)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_distinguishes_signed_zero_during_selection_and_keeps_native_raw_encoding() -> TestResult {
+    let values = [-0.0, -0.0, 0.0, 0.0, 1.0, -0.0, -0.0, 0.0, 0.0].map(Value::Double);
+    let memory = MemoryDatastore::new();
+    memory.update(&[valued_series("cpu", &values)])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!("selector=cpu%7B%7D&start=1&end=9&dedup&sortmeta&format={format}"),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(response_ticks(&response, format)?, [9, 7, 5, 4, 2, 1]);
+        if format == "raw" {
+            // GTSEncoder's native identical-double flag uses numeric equality, like Java,
+            // so opposite signed zeros retain their timestamps but inherit the prior sign.
+            for (point, expected) in raw_points(&response)?
+                .iter()
+                .zip([-0.0_f64, -0.0, 1.0, -0.0, -0.0, -0.0])
+            {
+                let Value::Double(value) = &point.3 else {
+                    return Err(TestError::MissingEncoder.into());
+                };
+                assert_eq!(value.to_bits(), expected.to_bits());
+            }
+        } else {
+            let rendered: Vec<_> = body(&response)?
+                .lines()
+                .filter_map(|line| line.rsplit_once(' ').map(|(_, value)| value))
+                .collect();
+            assert_eq!(rendered, ["-0.0", "0.0", "1.0", "-0.0", "0.0", "0.0"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_includes_location_and_elevation_presence_and_changes() -> TestResult {
+    let a = warpscript::geoxp::to_geoxp_point(48.0, 2.0);
+    let b = warpscript::geoxp::to_geoxp_point(49.0, 3.0);
+    let n = NO_LOCATION;
+    let e = NO_ELEVATION;
+    let tuples = [
+        (n, e, 1),
+        (n, e, 1),
+        (a, e, 1),
+        (a, e, 1),
+        (b, e, 1),
+        (b, 123, 1),
+        (b, 123, 1),
+        (n, 123, 1),
+        (n, e, 1),
+        (n, e, 2),
+        (n, e, 2),
+    ];
+    let mut located = series("cpu", "north", 0);
+    for (tick, &(location, elevation, value)) in (1..).zip(tuples.iter().rev()) {
+        located.set_value(tick, location, elevation, &Value::Long(value), false);
+    }
+    let memory = MemoryDatastore::new();
+    memory.update(&[located])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let expected_ticks = [11, 9, 7, 6, 4, 3, 2, 1];
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!("selector=cpu%7B%7D&start=1&end=11&dedup&format={format}"),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(response_ticks(&response, format)?, expected_ticks);
+        if format == "raw" {
+            let expected: Vec<_> = expected_ticks
+                .iter()
+                .map(|&tick| {
+                    let (location, elevation, value) = tuples[(11 - tick) as usize];
+                    (tick, location, elevation, Value::Long(value))
+                })
+                .collect();
+            assert_eq!(raw_points(&response)?, expected);
+        } else {
+            assert!(body(&response)?.contains("/123 "));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_empty_singleton_pair_and_changed_final_point_have_no_extra_tail() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for (values, expected) in [
+        (vec![], vec![]),
+        (vec![Value::Boolean(false)], vec![1]),
+        (vec![Value::Long(7); 2], vec![2, 1]),
+        (
+            vec![Value::Long(7), Value::Long(7), Value::Long(8)],
+            vec![3, 1],
+        ),
+    ] {
+        let memory = MemoryDatastore::new();
+        memory.update(&[valued_series("cpu", &values)])?;
+        memory.update_metadata(&[series("empty", "north", 0).metadata], false)?;
+        let datastore: Arc<dyn Datastore> = Arc::new(memory);
+        for format in ["text", "fulltext", "raw"] {
+            for count in ["", "&count=0", "&count=1"] {
+                let response = fetch_from(
+                    &datastore,
+                    &format!("selector=~.*%7B%7D&start=1&end=3&dedup&format={format}{count}"),
+                    &token,
+                )?;
+                status(&response, 200);
+                let ticks = if count == "&count=0" {
+                    vec![]
+                } else if count == "&count=1" {
+                    expected.iter().copied().take(1).collect()
+                } else {
+                    expected.clone()
+                };
+                assert_eq!(response_ticks(&response, format)?, ticks);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_follows_skip_timestep_step_and_input_count_without_refilling() -> TestResult {
+    let memory = MemoryDatastore::new();
+    let values = [999, 7, 8, 8, 8, 7, 8, 8, 8, 7, 8, 9].map(Value::Long);
+    memory.update(&[valued_series("cpu", &values)])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "fulltext", "raw"] {
+        for (count, ticks) in [
+            ("count=3", [11, 3]),
+            ("count=2", [11, 7]),
+            ("timespan=-3", [11, 3]),
+        ] {
+            let response = fetch_from(
+                &datastore,
+                &format!(
+                    "selector=cpu%7B%7D&start=1&end=12&skip=1&step=2&timestep=2&{count}&dedup&format={format}"
+                ),
+                &token,
+            )?;
+            status(&response, 200);
+            assert_eq!(response_ticks(&response, format)?, ticks);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_keeps_metadata_scope_pagination_redaction_and_format_rules() -> TestResult {
+    let memory = MemoryDatastore::new();
+    memory.update(&[
+        series("aaa", "south", 4),
+        valued_series("cpu", &[const { Value::Long(7) }; 4]),
+        valued_series("ram", &[const { Value::Long(7) }; 4]),
+    ])?;
+    memory.update_metadata(&[series("ram", "north", 0).metadata], false)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    for expose in [false, true] {
+        let mut read = reader();
+        if expose {
+            read.attributes = Some([(".expose".into(), "false".into())].into());
+        }
+        let token = codec()?.encode_read(&read)?;
+        for format in ["text", "fulltext", "raw"] {
+            let response = fetch_from(
+                &datastore,
+                &format!(
+                    "selector=~.*%7Btenant=south%7D&start=1&end=4&gskip=1&gcount=1&dedup=false&showattr=false&sortmeta=false&format={format}"
+                ),
+                &token,
+            )?;
+            status(&response, 200);
+            assert_eq!(response_ticks(&response, format)?, [4, 1]);
+            let content = body(&response)?;
+            assert!(content.contains("ram{"));
+            assert!(!content.contains("cpu{"));
+            assert!(!content.contains("south"));
+            assert_eq!(content.contains(".owner="), expose);
+            assert_eq!(content.contains(".producer="), expose);
+            assert_eq!(
+                content.contains("{unit=a%20%2B%20%27%20%C3%A9}"),
+                format != "raw"
+            );
+            assert_eq!(
+                content.matches("ram{").count(),
+                if format == "fulltext" { 2 } else { 1 }
+            );
+            let separate = fetch_from(
+                &datastore,
+                &format!(
+                    "selector=cpu%7B%7D+ram%7B%7D+cpu%7B%7D&start=1&end=4&dedup&format={format}"
+                ),
+                &token,
+            )?;
+            status(&separate, 200);
+            assert_eq!(response_ticks(&separate, format)?, [4, 1, 4, 1, 4, 1]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_resets_per_decoder_and_raw_carries_output_count_with_source_trimming() -> TestResult {
+    let memory = MemoryDatastore::new();
+    memory.update(&[valued_series(
+        "cpu",
+        &[
+            Value::Long(7),
+            Value::Long(7),
+            Value::Long(8),
+            Value::Long(8),
+        ],
+    )])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let query = "selector=cpu%7B%7D+cpu%7B%7D+cpu%7B%7D&end=4&count=4&dedup";
+    let response = fetch_from(&datastore, &format!("{query}&format=raw"), &token)?;
+    status(&response, 200);
+    assert_eq!(response_ticks(&response, "raw")?, [4, 2, 1, 2]);
+    assert_eq!(body(&response)?.lines().count(), 2);
+    for format in ["text", "fulltext"] {
+        let response = fetch_from(&datastore, &format!("{query}&format={format}"), &token)?;
+        status(&response, 400);
+        assert!(body(&response)?.contains("exhausted text count"));
+        assert!(
+            !body(&response)?.contains("cpu{"),
+            "no partial data or synthetic null point"
+        );
+    }
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!("selector=cpu%7B%7D+cpu%7B%7D&start=1&end=4&dedup&format={format}"),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(response_ticks(&response, format)?, [4, 2, 1, 4, 2, 1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn dedup_cannot_hide_excess_input_points_candidates_or_expanded_bytes() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for (series_count, points, options, cause) in [
+        (1, 1001, "", "series points > 1000"),
+        (11, 1000, "&count=1000", "total points > 10000"),
+        (
+            1,
+            10_001,
+            "&step=10000&count=2",
+            "thinning candidates > 10000",
+        ),
+        (
+            11,
+            10_000,
+            "&step=10000&count=1",
+            "total candidates > 100000",
+        ),
+    ] {
+        let memory = MemoryDatastore::new();
+        let values = vec![Value::Long(7); points];
+        let records: Vec<_> = (0..series_count)
+            .map(|index| valued_series(&format!("s{index:03}"), &values))
+            .collect();
+        memory.update(&records)?;
+        let datastore: Arc<dyn Datastore> = Arc::new(memory);
+        for format in ["text", "fulltext", "raw"] {
+            let response = fetch_from(
+                &datastore,
+                &format!("selector=~.*%7B%7D&start=1&end={points}&dedup&format={format}{options}"),
+                &token,
+            )?;
+            status(&response, 413);
+            assert!(body(&response)?.contains(cause), "{response}");
+            assert!(!body(&response)?.contains("s000{"), "errors must be atomic");
+        }
+        if points == 1001 {
+            for format in ["text", "fulltext", "raw"] {
+                let response = fetch_from(
+                    &datastore,
+                    &format!(
+                        "selector=~.*%7B%7D&start=1&end=1001&count=1000&dedup&format={format}"
+                    ),
+                    &token,
+                )?;
+                status(&response, 200);
+                assert_eq!(response_ticks(&response, format)?, [1001, 2]);
+            }
+        }
+    }
+    let memory = MemoryDatastore::new();
+    memory.update(&[valued_series(
+        "huge",
+        &vec![Value::from("a".repeat(1_000_000)); 3],
+    )])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!("selector=huge%7B%7D&start=1&end=3&dedup&format={format}"),
+            &token,
+        )?;
+        status(&response, 413);
+        assert!(body(&response)?.contains("expanded series > 8 MiB"));
+        assert!(!body(&response)?.contains("huge{"));
+    }
+    Ok(())
+}
+
 #[test]
 fn text_scopes_before_series_and_point_pagination() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
@@ -426,7 +918,9 @@ fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
         "format=fulltsv",
         "format=null",
         "format=unknown",
-        "dedup",
+        "dedup&format=json",
+        "dedup&sample=1",
+        "dedup&boundary.pre=1",
         "sample=1",
         "boundary.pre=1",
         "boundary.post=1",
@@ -902,6 +1396,110 @@ fn malformed_forms_numbers_aliases_and_backend_headers_are_rejected() -> TestRes
     Ok(())
 }
 
+#[test]
+fn malformed_post_forms_and_decoded_selectors_fail_before_storage() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for encoded in ["%=x", "selector=%GG"] {
+        let response = exchange(
+            &configured()?,
+            None,
+            "POST",
+            "?selector=cpu%7B%7D&end=9&count=1",
+            &format!(
+                "X-Warp10-Token: {token}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            ),
+            encoded.as_bytes(),
+        )?;
+        status(&response, 400);
+        assert_eq!(body(&response)?, "invalid URL encoding in fetch parameters");
+    }
+    for selector in [
+        "cpu{private-invalid-label}",
+        "%GG{}",
+        "cpu{%GG=value}",
+        "cpu{label=%GG}",
+    ] {
+        let response = exchange(
+            &configured()?,
+            None,
+            "GET",
+            &format!("?selector={}&end=9&count=1&gcount=0", url_encode(selector)),
+            &format!("X-Warp10-Token: {token}\r\n"),
+            b"",
+        )?;
+        status(&response, 400);
+        assert_eq!(body(&response)?, "invalid fetch selector");
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_zero_timespan_is_an_empty_range_not_a_count_alias() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for bounds in [
+        "end=9&timespan=-0",
+        "start=1&timespan=-0",
+        "end=9&timespan=-0&count=1",
+    ] {
+        for format in ["text", "fulltext", "raw"] {
+            let response = fetch(
+                &format!("selector=cpu%7B%7D&{bounds}&dedup&format={format}"),
+                &token,
+            )?;
+            status(&response, 200);
+            assert_eq!(body(&response)?, "");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn type_probe_points_count_toward_the_total_candidate_limit_atomically() -> TestResult {
+    let memory = Arc::new(MemoryDatastore::new());
+    let records: Vec<_> = (0..10)
+        .map(|index| {
+            let points = if index == 9 { 9990 } else { 10_000 };
+            series(&format!("s{index:03}"), "north", points)
+        })
+        .collect();
+    memory.update(&records)?;
+    let datastore: Arc<dyn Datastore> = memory.clone();
+    let token = codec()?.encode_read(&reader())?;
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!(
+                "selector=~.*%7B%7D&start=1&end=10000&step=10000&count=1&dedup&format={format}"
+            ),
+            &token,
+        )?;
+        status(&response, 200);
+        let expected: Vec<_> = std::iter::repeat_n(10_000, 9).chain([9990]).collect();
+        assert_eq!(response_ticks(&response, format)?, expected);
+    }
+    // 99990 data points + 10 successful type-probe points exactly fill the work budget.
+    // One extra data point reaches 100000 before the last probe, which must then fail.
+    let mut extra = series("s009", "north", 0);
+    extra.set_value(9991, NO_LOCATION, NO_ELEVATION, &Value::Long(99_910), false);
+    memory.update(&[extra])?;
+    for format in ["text", "fulltext", "raw"] {
+        let response = fetch_from(
+            &datastore,
+            &format!(
+                "selector=~.*%7B%7D&start=1&end=10000&step=10000&count=1&dedup&format={format}"
+            ),
+            &token,
+        )?;
+        status(&response, 413);
+        assert_eq!(
+            body(&response)?,
+            "fetch resource limit exceeded: total candidates > 100000"
+        );
+        assert!(!body(&response)?.contains("s000{"), "no partial response");
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct UnscopedStore;
 impl Datastore for UnscopedStore {
@@ -984,19 +1582,18 @@ fn all_nonfinite_values_are_refused_before_any_encoding() -> TestResult {
     for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let datastore: Arc<dyn Datastore> = Arc::new(InvalidDataStore { number });
         for format in ["text", "fulltext", "raw"] {
-            let response = exchange(
-                &configured()?,
-                Some(&datastore),
-                "GET",
-                &format!("?selector=cpu%7B%7D&end=1&count=1&format={format}"),
-                &format!("X-Warp10-Token: {token}\r\n"),
-                b"",
-            )?;
-            status(&response, 500);
-            assert!(
-                !body(&response)?.contains("cpu{"),
-                "no partial data may leave the edge"
-            );
+            for dedup in ["", "&dedup"] {
+                let response = fetch_from(
+                    &datastore,
+                    &format!("selector=cpu%7B%7D&end=1&count=1&format={format}{dedup}"),
+                    &token,
+                )?;
+                status(&response, 500);
+                assert!(
+                    !body(&response)?.contains("cpu{"),
+                    "no partial data may leave the edge"
+                );
+            }
         }
     }
     Ok(())
@@ -1017,19 +1614,18 @@ fn mixed_stored_types_are_explicitly_refused_not_coerced() -> TestResult {
     let datastore: Arc<dyn Datastore> = Arc::new(memory);
     let token = codec()?.encode_read(&reader())?;
     for format in ["text", "fulltext", "raw"] {
-        let response = exchange(
-            &configured()?,
-            Some(&datastore),
-            "GET",
-            &format!("?selector=cpu%7B%7D&start=1&end=2&count=1&format={format}"),
-            &format!("X-Warp10-Token: {token}\r\n"),
-            b"",
-        )?;
-        status(&response, 400);
-        assert!(
-            body(&response)?.contains("mixed stored value types"),
-            "mixed types must never be a lossy 200 response: {response}"
-        );
+        for dedup in ["", "&dedup"] {
+            let response = fetch_from(
+                &datastore,
+                &format!("selector=cpu%7B%7D&start=1&end=2&count=1&format={format}{dedup}"),
+                &token,
+            )?;
+            status(&response, 400);
+            assert!(
+                body(&response)?.contains("mixed stored value types"),
+                "mixed types must never be a lossy 200 response: {response}"
+            );
+        }
     }
     Ok(())
 }
@@ -1161,20 +1757,21 @@ fn public_fetch_drives_production_influx_scoped_and_bounded_sql_reads() -> TestR
         Box::new(InfluxQueries),
     ));
     let token = codec()?.encode_read(&reader())?;
-    let response = exchange(
-        &configured()?,
-        Some(&datastore),
-        "GET",
-        "?selector=cpu%7Btenant=south%7D&start=1&end=9&gskip=1&gcount=1&skip=1&step=2&timestep=2&count=2&sortmeta",
-        &format!("X-Warp10-Token: {token}\r\n"),
-        b"",
-    )?;
-    status(&response, 200);
-    assert_eq!(
-        body(&response)?,
-        "8// cpu{.app=app,host=b,tenant=north} 80\n=4// 40\n",
-        "the real Influx adapter must apply authorization before pagination, then skip, timestep anchoring, step and count"
-    );
+    for dedup in ["", "&dedup=false"] {
+        let response = fetch_from(
+            &datastore,
+            &format!(
+                "selector=cpu%7Btenant=south%7D&start=1&end=9&gskip=1&gcount=1&skip=1&step=2&timestep=2&count=2&sortmeta{dedup}"
+            ),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(
+            body(&response)?,
+            "8// cpu{.app=app,host=b,tenant=north} 80\n=4// 40\n",
+            "the real Influx adapter must apply authorization before pagination, then skip, timestep anchoring, step, count and dedup"
+        );
+    }
     Ok(())
 }
 
@@ -1196,24 +1793,23 @@ fn accumulated_text_and_raw_byte_limits_never_send_partial_data() -> TestResult 
     memory.update(&records)?;
     let datastore: Arc<dyn Datastore> = Arc::new(memory);
     let token = codec()?.encode_read(&reader())?;
-    for format in ["text", "raw"] {
-        let response = exchange(
-            &configured()?,
-            Some(&datastore),
-            "GET",
-            &format!("?selector=~.*%7B%7D&end=1&count=1&gcount=100&format={format}"),
-            &format!("X-Warp10-Token: {token}\r\n"),
-            b"",
-        )?;
-        status(&response, 413);
-        assert!(
-            body(&response)?.contains("response > 8 MiB"),
-            "aggregate bytes need their own bound: {response}"
-        );
-        assert!(
-            !body(&response)?.contains("s000{"),
-            "no partial series may be written"
-        );
+    for format in ["text", "fulltext", "raw"] {
+        for dedup in ["", "&dedup"] {
+            let response = fetch_from(
+                &datastore,
+                &format!("selector=~.*%7B%7D&end=1&count=1&gcount=100&format={format}{dedup}"),
+                &token,
+            )?;
+            status(&response, 413);
+            assert!(
+                body(&response)?.contains("response > 8 MiB"),
+                "aggregate bytes need their own bound: {response}"
+            );
+            assert!(
+                !body(&response)?.contains("s000{"),
+                "no partial series may be written"
+            );
+        }
     }
     Ok(())
 }
@@ -1223,6 +1819,8 @@ enum Malformation {
     ExtraSeries,
     TooManyPoints,
     NoProbePage,
+    ExtraProbeSeries,
+    TooManyProbePoints,
     ChangedMetadata,
     WrongType,
     EmptyProbes,
@@ -1260,6 +1858,12 @@ impl Datastore for MalformedStore {
         if request.value_type.is_some() {
             match self.mode {
                 Malformation::NoProbePage => return Ok(Vec::new()),
+                Malformation::ExtraProbeSeries => found.extend(found.clone()),
+                Malformation::TooManyProbePoints => {
+                    for result in &mut found {
+                        result.set_value(2, NO_LOCATION, NO_ELEVATION, &Value::Long(2), false);
+                    }
+                }
                 Malformation::ChangedMetadata => {
                     for result in &mut found {
                         result.metadata.name = Some("private-concurrent-name".into());
@@ -1307,6 +1911,8 @@ fn malformed_backend_pages_and_probe_causes_fail_atomically_and_privately() -> T
         Malformation::ExtraSeries,
         Malformation::TooManyPoints,
         Malformation::NoProbePage,
+        Malformation::ExtraProbeSeries,
+        Malformation::TooManyProbePoints,
         Malformation::ChangedMetadata,
         Malformation::WrongType,
         Malformation::EmptyProbes,

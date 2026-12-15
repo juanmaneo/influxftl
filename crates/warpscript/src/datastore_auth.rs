@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::datastore::{Datastore, FetchRequest, Selector};
+use crate::datastore::{
+    BoundedDeleteError, Datastore, DeleteLimits, DeleteRequest, FetchRequest, Selector,
+};
 use crate::gts::{GeoTimeSerie, Metadata};
 use crate::quasar::{QuasarError, ReadToken, StringMap, WriteToken};
 use crate::selector::Selector as ValueSelector;
@@ -270,6 +272,7 @@ pub struct WritePrincipal {
     producer: String,
     application: String,
     pub(crate) expose: bool,
+    operation: WriteOperation,
 }
 
 fn uuid(bytes: &[u8], field: &'static str) -> Result<String> {
@@ -428,12 +431,24 @@ impl WritePrincipal {
         }
         let mut labels = record.labels.unwrap_or_else(IndexMap::new);
         labels.retain(|name, _| !RESERVED.contains(&name.as_str()));
+        if operation == WriteOperation::Delete
+            && labels
+                .values()
+                .chain(std::iter::once(&record.app_name))
+                .any(|value| value.is_empty() || value.starts_with(['=', '~']))
+        {
+            // Java DELETE treats these token values as selectors, unlike literal write stamping.
+            return Err(
+                AuthorizationError::UnsupportedPolicy("delete token selectors".into()).into(),
+            );
+        }
         Ok(Self {
             labels,
             owner,
             producer,
             application: record.app_name,
             expose,
+            operation,
         })
     }
 
@@ -448,6 +463,58 @@ impl WritePrincipal {
         metadata
             .labels
             .insert(".app".into(), self.application.clone());
+    }
+
+    fn require_delete(&self) -> Result<()> {
+        if self.operation != WriteOperation::Delete {
+            return Err(AuthorizationError::Forbidden("DELETE").into());
+        }
+        Ok(())
+    }
+
+    /// Preview a deletion under this DELETE grant and redact the owned result. Limits apply to
+    /// the full unredacted metadata, not just output. Directory lookup allocation/work may be
+    /// unbounded: the datastore's scoped directory API returns a complete vector.
+    pub fn preview_delete(
+        &self,
+        datastore: &dyn Datastore,
+        selectors: &mut [Selector],
+        limits: DeleteLimits,
+    ) -> std::result::Result<Vec<Metadata>, BoundedDeleteError> {
+        self.require_delete()?;
+        let scope = self.delete_scope();
+        scope.constrain_selectors(selectors);
+        let mut metadata = datastore.find_scoped(selectors, &scope)?;
+        limits.check(&metadata)?;
+        for entry in &mut metadata {
+            hide_identity(entry, self.expose);
+        }
+        Ok(metadata)
+    }
+
+    /// Delete a bounded, scoped selection, returning redacted owned metadata. The backend MUST
+    /// enforce limits before mutation against the same selection under a lock/transaction;
+    /// unsupported backends refuse, even when an earlier lookup might have found no matches.
+    pub fn delete_bounded(
+        &self,
+        datastore: &dyn Datastore,
+        request: &mut DeleteRequest,
+        limits: DeleteLimits,
+    ) -> std::result::Result<Vec<Metadata>, BoundedDeleteError> {
+        self.require_delete()?;
+        if request.range.is_some_and(|(start, end)| start > end) {
+            return Err(BoundedDeleteError::InvalidRange);
+        }
+        let scope = self.delete_scope();
+        scope.constrain_selectors(&mut request.selectors);
+        let mut metadata = datastore.delete_scoped_bounded(request, &scope, limits)?;
+        // Defend the output boundary too. A backend violating the pre-mutation contract cannot
+        // be rolled back here; like the other storage APIs, implementations are trusted.
+        limits.check(&metadata)?;
+        for entry in &mut metadata {
+            hide_identity(entry, self.expose);
+        }
+        Ok(metadata)
     }
 
     pub(crate) fn delete_scope(&self) -> LabelScope {

@@ -219,12 +219,22 @@ Owned metadata is redacted before serialization: `.owner` / `.producer` are hidd
 | `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the previous timestep-eligible point, before step. Every eligible point advances the anchor, even if step then discards it. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
 | `format` | Absent / `text`, `fulltext`, or `raw`. Unknown formats fail rather than falling back to text. |
 | `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
+| `dedup` | Presence-based, including `dedup=false`. After backend skip/thinning/count, compares adjacent location/elevation/value tuples, ignoring ticks. Retains the first point, changes, and the final point, not every run's endpoint. Finite signed zeros compare distinctly. Never refills removed points or bypasses input/work limits. |
 
 Selectors can overlap. The handler preserves the reference's consecutive-metadata count budget:
 with explicit nonnegative count, an immediately repeated identical series does not get a fresh
 point budget. A repeat separated by another nonempty series can appear again. Each selector
 starts a new compact-text naming context. Ordering is the datastore's deterministic class/label
 order, **not** Warp 10's keyed directory ID ordering.
+
+Deduplication resets for each returned decoder/series page. Text/fulltext charge the consecutive
+metadata count budget for consumed points, including suppressed duplicates. Raw first deduplicates,
+then enforces that carried budget; when it shrinks an overlapping page it reproduces the reference's
+already-read-first-point skip. A nonempty repeated decoder with an exhausted text/fulltext count is
+refused (`400`): the reference flushes a synthetic tick-zero/null record in this case, which the scalar
+API cannot represent losslessly. Physical backend decoder chunk boundaries are not reproduced.
+Native raw encoding retains its existing identical-double compression behavior, including signed-zero
+inheritance; retaining distinct zero ticks does not imply distinct encoded signs.
 
 ### Output and explicit refusals
 
@@ -242,11 +252,11 @@ order, **not** Warp 10's keyed directory ID ordering.
 - **Wrapper is refused (`400`)**: the reference requires signed fetch and emits wrapper ID,
   SipHash MAC and OPB64 compact-Thrift. Fetch signing/PSK and keyed IDs are not implemented;
   the native wrapper codec alone is insufficient. `X-Warp10-Fetch-Signature` is also refused.
-- `tsv`, `fulltsv`, `pack`, `null`, `dedup`, `sample`, `boundary.pre`, `boundary.post`,
+- `tsv`, `fulltsv`, `pack`, `null`, `sample`, `boundary.pre`, `boundary.post`,
   `activeafter`, `quietafter`, `showerrors`, `attr.*`, `find.attr.*`, backend attribute headers,
   accelerator options, `unpack`, packing options (`maxsize`, `suffix`, `chunksize`), `limit`,
   unknown parameters and other formats are explicitly refused (`400`). Boundary/count and
-  per-format dedup semantics are not approximated. There is no split-fetch `/api/v0/sfetch`.
+  unsupported decoder/value semantics are not approximated. There is no split-fetch `/api/v0/sfetch`.
 
 Success is `200`; handler successes/errors include `Access-Control-Allow-Origin: *` and
 `X-Warp10-Timeunit: 1000000`. Missing/unconfigured/invalid/expired/revoked/wrong-kind/denied
@@ -259,7 +269,8 @@ Server-level framing/encoding failures retain the existing server error/header b
 ### Resource bounds and backend caveats
 
 - Maximum **16 selectors**, **100 selected series** (including empty/overlapping selections),
-  **1,000 output points per series**, **10,000 total output points** and **8 MiB response bytes**.
+  **1,000 selected points per series**, **10,000 total selected points** and **8 MiB response bytes**.
+  Dedup-suppressed input still counts toward these limits; raw charges its full dedup input.
 - `gskip` is capped at **1,000**, point `skip` at **100,000**. Explicit count/gcount above their
   maxima return `413`; absent/negative count or absent gcount use bounded sentinel reads to
   detect overflow and refuse, **not** silently truncate. Explicit allowed counts/pages do
@@ -517,6 +528,83 @@ framing, budgets and private failures. The optional `influxdb3` integration targ
 HTTP META → FIND/FETCH on live Core: empty strings survive replacements, `{}` clears them,
 stamped identity is retained and datapoints stay unchanged. These are not live Warp 10
 endpoint comparisons or persisted-Core validation.
+
+## HTTP `/api/v0/delete`
+
+A bounded port of the pinned `StandaloneDeleteHandler`, using configured Quasar write principals
+and the datastore's label-only authorization. **GET, POST and HEAD can all mutate**, as in the
+reference; HEAD suppresses only the entity. OPTIONS uses the existing public preflight. Other
+methods return `405` with `Allow: GET,POST,HEAD,OPTIONS`. Do not probe this URL as a health check.
+
+### Authentication and parameters
+
+Only `X-Warp10-Token` authorizes deletion. Query/form `token` values are ignored, never a fallback.
+Missing/unconfigured, expired, revoked, wrong-kind, `.nodelete`, delegated (producer != owner), and
+unsupported-policy tokens give `403`. Authorization precedes form-body reading and selector
+inspection, after HTTP framing validation. Bearer and capability credentials do not authorize it.
+
+One `selector` is required. Query parameters precede POST UTF-8
+`application/x-www-form-urlencoded` body parameters; the first repeated value wins. The body is
+limited to **64 KiB**. Nonempty bodies without POST form encoding, gzip, duplicate singleton
+headers, transfer encoding, other `X-Warp10-*` headers and unknown parameters are refused.
+
+| Parameter | Contract |
+|---|---|
+| `selector` | One nonempty class/label selector, with separate form and selector decoding layers. Invalid syntax/regular expressions fail even on empty storage. |
+| `start`, `end` | Both present or both absent. Inclusive signed-i64 microseconds or runtime-supported timezone-qualified ISO timestamps containing `T`. Reversed bounds, `now`, whitespace-padded numeric values, empty bounds and overflow are refused. A range retains metadata even when all points are deleted. |
+| `deleteall` | Presence confirms removal of the entire series when bounds are absent, including `deleteall=false`. Does not override supplied bounds. Required without bounds even for a preview. |
+| `dryrun` | Presence prevents mutation, including `dryrun=false`. Returns selected metadata, not point counts. Does not waive authentication, bounds/confirmation or budgets. |
+| `token` | Ignored; only the header is authoritative. |
+
+Token labels override conflicting caller filters. Owner/application constraints are forced, while
+caller producer filters survive. Positive authorization constraints use labels, never attributes.
+Ambiguous empty or `=`/`~`-prefixed token label/application values are refused: the reference
+interprets them as selectors, not literal write labels. Unsupported `.scope` and other token
+policies remain fail-closed.
+
+### Output, bounds and backend guarantees
+
+Success is `200` with percent-encoded `class{labels}{attributes}\r\n`, including both brace blocks.
+Owner/producer labels are hidden unless `.expose` is present (even `.expose=false`); attributes are
+not redacted. Results use backend lexical order, not keyed Warp 10 class/labels-ID order.
+All responses include CORS. Invalid/unsupported options give `400`, auth `403`, limits `413`,
+and missing/failing/unsupported storage `500`. Messages do not disclose credentials, selectors,
+configuration values or backend causes. These private error/status conventions deliberately differ
+from the reference's predominantly `500` authentication/parameter errors.
+
+At most **100 selected series** and **8 MiB conservative metadata/output accounting** are allowed.
+The byte budget charges unredacted class, labels, attributes and source at threefold UTF-8 expansion,
+plus record/entry overhead; it can refuse an encoded response smaller than 8 MiB. Range selections
+count series even when no points lie within the range. Over-limit selections mutate nothing.
+
+Destructive requests use `Datastore::delete_scoped_bounded`, which defaults to refusal and must
+select, validate the complete selection, and mutate that exact selection under one lock/transaction
+or equivalent guarantee. It never falls back to a lookup followed by unbounded or unscoped deletion.
+Memory implements this atomically. The old `delete_scoped` method alone does not opt a backend in.
+**InfluxDB destructive requests remain refused without even contacting its transport**: table drops
+cannot enforce tenant isolation. Scoped dry-runs use its existing directory API.
+
+Directory scan allocation/work and datapoint-processing time remain unbounded; these are not a
+process-memory, concurrency or wall-time quota. There is no cross-request snapshot. A third-party
+backend is trusted to honor the pre-mutation contract; post-result validation cannot roll back a
+backend that violates it. Response transmission can fail after deletion has completed.
+
+### Explicit policy refusals and validation
+
+`minage`, `metaonly`, activity filters, accelerator options and all other non-allowlisted parameters
+are refused. Configured plugins, Datalog, accelerator defaults, header aliases, token files,
+tenant-prefix and activity policies are refused, including empty/false settings. `warp.delete.disabled`
+presence denies access even when its value is `false`; a configured `standalone.delete.disable`
+also refuses operation. Only `warp.timeunits=us`, `warp10.absent.label.support=true` and
+`warp10.expose.owner.producer=false` are accepted when these properties are explicitly set.
+No plugin veto, metadata-only delete or operational policy is silently ignored.
+
+`crates/influxftl/tests/http_delete.rs` exercises public TCP, Quasar, Memory, refusing backends and
+the production Influx transport's non-contact refusal. `crates/warpscript/tests/delete_principal.rs`
+covers operation-bound grants, direct backend checks and concurrent additions at the series limit.
+Tests cover actual HEAD bytes, withheld unauthorized bodies, isolation/redaction, encoding,
+inclusive ranges, flag presence, budget atomicity and private failures. These are source-backed
+Rust tests, **not live Warp 10 deletion conformance or persisted-Core validation**.
 
 ## InfluxDB 3
 
