@@ -1,7 +1,7 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 // Derived from Warp 10 (Copyright 2018-2024 SenX S.A.S., Apache-2.0), ported to Rust and modified.
 
-//! Bounded, unsigned EgressFetchHandler 3.5.0 text/fulltext/raw data reads.
+//! Bounded, unsigned EgressFetchHandler 3.5.0 text, TSV and raw data reads.
 
 use indexmap::IndexMap;
 use warpscript::datastore::{
@@ -136,6 +136,8 @@ fn number(
 enum Format {
     Text,
     FullText,
+    Tsv,
+    FullTsv,
     Raw,
 }
 
@@ -184,6 +186,8 @@ impl Options {
         let format = match values.get("format").map(String::as_str) {
             None | Some("text") => Format::Text,
             Some("fulltext") => Format::FullText,
+            Some("tsv") => Format::Tsv,
+            Some("fulltsv") => Format::FullTsv,
             Some("raw") => Format::Raw,
             Some("json") => return Err(FetchError::Unsupported("json requires keyed labels IDs")),
             Some("wrapper") => {
@@ -317,12 +321,11 @@ impl Options {
     }
 }
 
-fn labels(output: &mut String, entries: &IndexMap<String, String>, sort: bool) {
+fn entries(output: &mut String, entries: &IndexMap<String, String>, sort: bool) {
     let mut ordered: Vec<_> = entries.iter().collect();
     if sort {
         ordered.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
     }
-    output.push('{');
     for (index, (name, value)) in ordered.into_iter().enumerate() {
         if index > 0 {
             output.push(',');
@@ -331,13 +334,20 @@ fn labels(output: &mut String, entries: &IndexMap<String, String>, sort: bool) {
         output.push('=');
         output.push_str(&url_encode(value));
     }
+}
+
+fn labels(output: &mut String, values: &IndexMap<String, String>, sort: bool) {
+    output.push('{');
+    entries(output, values, sort);
     output.push('}');
 }
 
 fn metadata_text(metadata: &Metadata, options: &Options) -> String {
     let mut output = url_encode(metadata.name.as_deref().unwrap_or(""));
     labels(&mut output, &metadata.labels, options.sort_metadata);
-    if options.show_attributes && !matches!(options.format, Format::Raw) {
+    if (options.show_attributes || matches!(options.format, Format::Tsv | Format::FullTsv))
+        && !matches!(options.format, Format::Raw)
+    {
         labels(&mut output, &metadata.attributes, options.sort_metadata);
     }
     output
@@ -383,6 +393,28 @@ fn check_size(series: &GeoTimeSerie, fulltext: bool) -> Result<(), FetchError> {
     Ok(())
 }
 
+fn append_tsv_point(output: &mut String, series: &GeoTimeSerie, index: usize) {
+    output.push_str(&series.tick_at(index).to_string());
+    output.push('\t');
+    let location = series.location_at(index);
+    if location == NO_LOCATION {
+        output.push('\t');
+    } else {
+        let (latitude, longitude) = geoxp::from_geoxp_point(location);
+        output.push_str(&double_to_text(latitude));
+        output.push('\t');
+        output.push_str(&double_to_text(longitude));
+    }
+    output.push('\t');
+    let elevation = series.elevation_at(index);
+    if elevation != NO_ELEVATION {
+        output.push_str(&elevation.to_string());
+    }
+    output.push('\t');
+    encode_value(output, &series.value_at(index));
+    output.push('\n');
+}
+
 fn render(
     series: &GeoTimeSerie,
     options: &Options,
@@ -399,6 +431,40 @@ fn render(
                 encoder.count(),
                 opb64_encode(encoder.bytes())
             ));
+        }
+    } else if matches!(options.format, Format::Tsv | Format::FullTsv) {
+        let full = matches!(options.format, Format::FullTsv);
+        let class = url_encode(series.metadata.name.as_deref().unwrap_or(""));
+        let mut label_entries = String::new();
+        entries(
+            &mut label_entries,
+            &series.metadata.labels,
+            options.sort_metadata,
+        );
+        let mut attribute_entries = String::new();
+        entries(
+            &mut attribute_entries,
+            &series.metadata.attributes,
+            options.sort_metadata,
+        );
+        for index in 0..series.size() {
+            if full {
+                output.push_str(&class);
+                output.push('\t');
+                output.push_str(&label_entries);
+                output.push('\t');
+                output.push_str(&attribute_entries);
+                output.push('\t');
+            } else if *display_name {
+                output.push_str("# ");
+                output.push_str(&metadata);
+                output.push('\n');
+                *display_name = false;
+            }
+            append_tsv_point(output, series, index);
+            if output.len() > MAX_OUTPUT {
+                return Err(FetchError::Limit("response > 8 MiB"));
+            }
         }
     } else {
         for index in 0..series.size() {
@@ -648,7 +714,10 @@ fn fetch(
                 return Err(FetchError::Limit("selected series > 100; specify gcount"));
             }
             remaining -= 1;
-            check_size(&series, matches!(options.format, Format::FullText))?;
+            check_size(
+                &series,
+                matches!(options.format, Format::FullText | Format::FullTsv),
+            )?;
             if series.size() > 0 {
                 let mut probe_page = page.clone();
                 probe_page.series_skip -= 1;
@@ -674,8 +743,21 @@ fn fetch(
             }
             // The reference carries count across consecutive identical metadata, including
             // selector overlap. Other repeated series are separate reads, not a global union.
-            if previous.as_ref() != Some(&series.metadata) {
+            let previous_metadata = previous.as_ref();
+            let metadata_changed = previous_metadata != Some(&series.metadata);
+            if metadata_changed {
                 previous_count = 0;
+            }
+            // TSV compares only class and labels, so attribute-only changes keep the header.
+            let display_changed = if matches!(options.format, Format::Tsv) {
+                previous_metadata.is_none_or(|previous| {
+                    previous.name != series.metadata.name
+                        || previous.labels != series.metadata.labels
+                })
+            } else {
+                metadata_changed
+            };
+            if display_changed {
                 display_name = true;
             }
             let raw_dedup = options.dedup && matches!(options.format, Format::Raw);
@@ -693,7 +775,7 @@ fn fetch(
                 // limit <= 1000 and previous_count >= 0, so allowed fits in usize.
                 let allowed = (limit - previous_count).max(0) as usize;
                 if options.dedup && !raw_dedup && allowed == 0 {
-                    // textDump's zero-budget tail flush emits a synthetic null at tick 0.
+                    // Non-raw dump tail flushes emit a synthetic null at tick 0 at zero budget.
                     // A scalar GTS cannot represent that decoder artifact losslessly.
                     return Err(FetchError::Unsupported(
                         "dedup with exhausted text count across consecutive metadata",

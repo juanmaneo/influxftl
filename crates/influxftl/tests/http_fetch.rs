@@ -233,8 +233,14 @@ fn response_ticks(response: &str, format: &str) -> Result<Vec<i64>, Box<dyn Erro
     }
     body(response)?
         .lines()
+        .filter(|line| format != "tsv" || !line.starts_with("# "))
         .map(|line| {
-            let tick = line.split('/').next().ok_or(TestError::MissingBody)?;
+            let tick = match format {
+                "tsv" => line.split('\t').next(),
+                "fulltsv" => line.split('\t').nth(3),
+                _ => line.split('/').next(),
+            }
+            .ok_or(TestError::MissingBody)?;
             Ok(tick.trim_start_matches('=').parse()?)
         })
         .collect()
@@ -246,7 +252,7 @@ fn dedup_is_presence_based_in_query_and_form_for_all_supported_formats() -> Test
     memory.update(&[valued_series("cpu", &[const { Value::Long(7) }; 4])])?;
     let datastore: Arc<dyn Datastore> = Arc::new(memory);
     let token = codec()?.encode_read(&reader())?;
-    for format in ["text", "fulltext", "raw"] {
+    for format in ["text", "fulltext", "tsv", "fulltsv", "raw"] {
         let query = format!("selector=cpu%7B%7D&start=1&end=4&format={format}");
         let unchanged = fetch_from(&datastore, &query, &token)?;
         status(&unchanged, 200);
@@ -929,14 +935,82 @@ fn global_owner_producer_exposure_applies_without_token_flag() -> TestResult {
 }
 
 #[test]
+fn tsv_formats_emit_reference_fields_and_always_include_attributes() -> TestResult {
+    let mut located = series("cpu", "north", 0);
+    let location = warpscript::geoxp::to_geoxp_point(48.0, 2.0);
+    located.set_value(1, location, 123, &Value::Long(7), false);
+    located.set_value(2, NO_LOCATION, NO_ELEVATION, &Value::Long(8), false);
+    let metadata = located.metadata.clone();
+    let memory = MemoryDatastore::new();
+    memory.update(&[located])?;
+    memory.update_metadata(&[metadata], false)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let (latitude, longitude) = warpscript::geoxp::from_geoxp_point(location);
+    let latitude = warpscript::format::double_to_text(latitude);
+    let longitude = warpscript::format::double_to_text(longitude);
+    let attributes = url_encode("a + ' é");
+    let labels = ".app=app,tenant=north";
+    let tsv = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=1&end=2&format=tsv&sortmeta&showattr=false",
+        &token,
+    )?;
+    status(&tsv, 200);
+    assert_eq!(
+        body(&tsv)?,
+        format!(
+            "# cpu{{{labels}}}{{unit={attributes}}}\n2\t\t\t\t8\n1\t{latitude}\t{longitude}\t123\t7\n"
+        )
+    );
+    let fulltsv = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=1&end=2&format=fulltsv&sortmeta&showattr=false",
+        &token,
+    )?;
+    status(&fulltsv, 200);
+    assert_eq!(
+        body(&fulltsv)?,
+        format!(
+            "cpu\t{labels}\tunit={attributes}\t2\t\t\t\t8\ncpu\t{labels}\tunit={attributes}\t1\t{latitude}\t{longitude}\t123\t7\n"
+        )
+    );
+    assert!(!body(&fulltsv)?.contains(".owner"));
+    Ok(())
+}
+
+#[test]
+fn fulltsv_repeated_metadata_is_charged_to_expanded_output_limit() -> TestResult {
+    let mut points = series("cpu", "north", 1000);
+    points
+        .metadata
+        .attributes
+        .insert("padding".into(), "x".repeat(3000));
+    let metadata = points.metadata.clone();
+    let memory = MemoryDatastore::new();
+    memory.update(&[points])?;
+    memory.update_metadata(&[metadata], false)?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let query = "selector=cpu%7B%7D&start=1&end=1000";
+    status(
+        &fetch_from(&datastore, &format!("{query}&format=tsv"), &token)?,
+        200,
+    );
+    status(
+        &fetch_from(&datastore, &format!("{query}&format=fulltsv"), &token)?,
+        413,
+    );
+    Ok(())
+}
+
+#[test]
 fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
     for extra in [
         "format=json",
         "format=wrapper",
         "format=pack",
-        "format=tsv",
-        "format=fulltsv",
         "format=null",
         "format=unknown",
         "dedup&format=json",

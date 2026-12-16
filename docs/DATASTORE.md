@@ -221,8 +221,8 @@ Owned metadata is redacted before serialization: `.owner` / `.producer` are hidd
 | `skip` | Most recent points to skip **before** thinning/count, per series. Negative acts as zero. |
 | `step` | At least 1; one in every `step` **timestep-eligible** points after skip, starting with the first eligible point. Ineligible points do not consume the step counter. |
 | `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the previous timestep-eligible point, before step. Every eligible point advances the anchor, even if step then discards it. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
-| `format` | Absent / `text`, `fulltext`, or `raw`. Unknown formats fail rather than falling back to text. |
-| `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
+| `format` | Absent / `text`, `fulltext`, `tsv`, `fulltsv`, or `raw`. Unknown formats fail rather than falling back to text. |
+| `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty; TSV formats always include attributes. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
 | `dedup` | Presence-based, including `dedup=false`. After backend skip/thinning/count, compares adjacent location/elevation/value tuples, ignoring ticks. Retains the first point, changes, and the final point, not every run's endpoint. Finite signed zeros compare distinctly. Never refills removed points or bypasses input/work limits. |
 
 Selectors can overlap. The handler preserves the reference's consecutive-metadata count budget:
@@ -231,10 +231,10 @@ point budget. A repeat separated by another nonempty series can appear again. Ea
 starts a new compact-text naming context. Ordering is the datastore's deterministic class/label
 order, **not** Warp 10's keyed directory ID ordering.
 
-Deduplication resets for each returned decoder/series page. Text/fulltext charge the consecutive
-metadata count budget for consumed points, including suppressed duplicates. Raw first deduplicates,
+Deduplication resets for each returned decoder/series page. Text/fulltext/tsv/fulltsv charge the
+consecutive metadata count budget for consumed points, including suppressed duplicates. Raw first deduplicates,
 then enforces that carried budget; when it shrinks an overlapping page it reproduces the reference's
-already-read-first-point skip. A nonempty repeated decoder with an exhausted text/fulltext count is
+already-read-first-point skip. A nonempty repeated decoder with an exhausted non-raw count is
 refused (`400`): the reference flushes a synthetic tick-zero/null record in this case, which the scalar
 API cannot represent losslessly. Physical backend decoder chunk boundaries are not reproduced.
 Native raw encoding retains its existing identical-double compression behavior, including signed-zero
@@ -247,6 +247,12 @@ inheritance; retaining distinct zero ticks does not imply distinct encoded signs
   labels. LF line endings; absent position components are empty. Strings use native quoted,
   percent-encoded scalar serialization, booleans `T` / `F` and numeric values native rendering.
 - **Fulltext:** class/labels and optional attributes on every line, without `=` prefixes.
+- **TSV:** a `# class{labels}{attributes}` comment when class/labels change, then timestamp,
+  latitude, longitude, elevation and encoded value as tab-separated columns. Attributes are always
+  included in the comment; absent position/elevation fields are empty.
+- **Full TSV:** class, labels, attributes, timestamp, latitude, longitude, elevation and encoded
+  value as tab-separated columns on every point. Attributes are always present; absent fields are
+  empty.
 - **Raw:** `base//count class{labels} OPB64-encoder` followed by CRLF. The production
   `GtsEncoder` re-encodes returned points at base `0`; bytes need not equal an upstream store's
   compression choices. This is encoder data, **not** a Thrift wrapper or executable source.
@@ -256,8 +262,8 @@ inheritance; retaining distinct zero ticks does not imply distinct encoded signs
 - **Wrapper is refused (`400`)**: the reference requires signed fetch and emits wrapper ID,
   SipHash MAC and OPB64 compact-Thrift. Fetch signing/PSK and keyed IDs are not implemented;
   the native wrapper codec alone is insufficient. `X-Warp10-Fetch-Signature` is also refused.
-- `tsv`, `fulltsv`, `pack`, `null`, `sample`, `boundary.pre`, `boundary.post`,
-  `activeafter`, `quietafter`, `showerrors`, `attr.*`, `find.attr.*`, backend attribute headers,
+- `pack`, `null`, `sample`, `boundary.pre`, `boundary.post`, `activeafter`, `quietafter`,
+  `showerrors`, `attr.*`, `find.attr.*`, backend attribute headers,
   accelerator options, `unpack`, packing options (`maxsize`, `suffix`, `chunksize`), `limit`,
   unknown parameters and other formats are explicitly refused (`400`). Boundary/count and
   unsupported decoder/value semantics are not approximated. There is no split-fetch `/api/v0/sfetch`.
@@ -287,10 +293,10 @@ Server-level framing/encoding failures retain the existing server error/header b
   `413`. All returned candidates, including sentinel points and type-probe samples, count toward a
   **100,000 total candidate** budget. InfluxDB SQL limits also include the bounded point skip.
 - A conservative **8 MiB expanded-series accounting** check precedes metadata cloning/output
-  encoding, including threefold percent expansion, repeated fulltext metadata and per-point
+  encoding, including threefold percent expansion, repeated fulltext/fulltsv metadata and per-point
   overhead. It includes candidate values and metadata even when ultimately hidden or omitted,
   so a request may be refused below the final byte limit. All doubles must be finite.
-- Output is buffered and all-or-error: no partial successful JSON/text, streaming iterator,
+- Output is buffered and all-or-error: no partial successful JSON/text/TSV, streaming iterator,
   `# ERROR:` trailer, response compression or snapshot isolation. Paging may repeatedly scan
   the directory. The trait returns owned vectors and does not bound backend directory scan
   allocations, network response allocation, regex CPU, query execution or total wall time;
@@ -307,9 +313,10 @@ Server-level framing/encoding failures retain the existing server error/header b
   These caveats are not claims of full EgressFetchHandler compatibility.
 
 `crates/influxftl/tests/http_fetch.rs` exercises the public HTTP server over TCP, with Quasar
-credentials, Memory and backend simulators. The optional `influxdb3` integration target checks
-homogeneous text/fulltext/raw output, time/count bounds and mixed-type refusal on disposable
-Core. These checks are not live Warp 10 endpoint comparisons or persisted-history validation.
+credentials, Memory and backend simulators, including all five text/TSV/raw output formats. The
+optional `influxdb3` integration target checks homogeneous text/fulltext/raw output, time/count bounds
+and mixed-type refusal on disposable Core. These are not live Warp 10 endpoint comparisons or
+persisted-history validation.
 No private tests, production test hooks, generated executable source or coverage exclusions are used.
 
 ## HTTP `POST /api/v0/update`

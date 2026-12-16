@@ -1628,10 +1628,12 @@ The full supported contracts, refusals and resource bounds are in
 [`DATASTORE.md`](DATASTORE.md#http-apiv0fetch). These source-backed implementations have public
 Rust integration tests, not fresh live Warp 10 endpoint proof.
 
-- HTTP FETCH accepts presence-based `dedup` for text/fulltext/raw, never refilling removed points.
-  It reproduces per-format count order, adjacent tuple comparison and final-point preservation.
-  A nonempty consecutive text/fulltext decoder with no remaining count is refused: the reference
-  emits a synthetic tick-zero/null tail in this case, outside the scalar result model. Physical
+- HTTP FETCH accepts `tsv` and `fulltsv` alongside text/fulltext/raw, preserving source field order,
+  metadata-comment behavior and unconditional attributes. Presence-based `dedup` works across all
+  five formats without refilling removed points. It reproduces per-format count order, adjacent tuple
+  comparison and final-point preservation. A nonempty consecutive non-raw decoder with no remaining
+  count is refused: the reference emits a synthetic tick-zero/null tail in this case, outside the
+  scalar result model. Physical
   storage decoder chunk boundaries are not reproduced. Existing mixed-type/binary/decimal value
   and unsupported-format refusals remain. Bounds charge suppressed inputs, so dedup cannot rescue
   an otherwise over-budget request. Raw keeps the native encoder's signed-zero compression.
