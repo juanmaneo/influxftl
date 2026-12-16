@@ -2,7 +2,7 @@
 
 Goal: existing Warp 10 clients and WarpScript programs run unchanged against influxftl, with InfluxDB 3 Core as storage. Registered function names alone do not establish compatibility.
 
-Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains one later commit; additions from that revision need separate conformance cases. Last updated: 2026-12-15.
+Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains one later commit; additions from that revision need separate conformance cases. Last updated: 2026-12-16.
 
 ## Implemented
 
@@ -12,7 +12,7 @@ Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains 
 - HTTP FETCH additionally supports presence-based `dedup` for text/fulltext/raw, including per-format count order, adjacent tuple equality, final-point preservation and bounded work. Exhausted consecutive text decoders requiring a synthetic null record are explicitly refused. Physical decoder chunking remains outside the GTS API; live endpoint proof is still required.
 - HTTP DELETE supports header-only Quasar write authentication, inclusive numeric/ISO ranges, presence-based dry-run/deleteall, redacted metadata output and 100-series/8 MiB conservative budgets. Memory validates the same scoped selection before mutation under one lock; third-party backends must implement the new default-refusing bounded contract. Influx destructive deletion stays refused. GET/POST/HEAD can mutate; HEAD is not a dry-run.
 - HTTP META supports literal metadata, replacement/clear order, stamped write identities and gzip with explicit body/record/buffer bounds. Full replacements preserve empty strings; delta HTTP is refused and backend writes are not transactional.
-- Quasar read/write token codec, expiry, application/token revocation snapshots and configured capability grants. Configured datastore functions enforce read/write principals, stamped write identities and scoped reads. Unsupported policies fail closed.
+- Quasar read/write token codec, expiry, application/token revocation snapshots and configured capability grants. Configured datastore functions enforce read/write principals, stamped write identities and scoped reads. The exact `warp10.expose.owner.producer=true` setting and token `.expose` both expose owner/producer labels in authorized results. Unsupported policies fail closed.
 - Memory storage and an InfluxDB 3 adapter. Encoder updates preserve same-tick input order. Core writes explicitly disable partial line acceptance. FETCH preserves exact buckets at nanosecond-domain edges; metadata writes read one latest snapshot per exact identity instead of class-wide history.
 - A restored live Warp 10 3.5.0 lane compares 34 deterministic interpreter programs, with strict success-only comparisons, version checks and binary/program hashes. All 34 match; this does not certify data endpoints or all WarpScript functions.
 - Disposable Core 3.12.3 probes verify multiline strings, same-timestamp merging, seven-day reads, omitted JSON nulls, auto-creation, table-name reuse, batching and HTTP 413. Live Rust tests cover authenticated HTTP UPDATE → FIND → script FETCH and HTTP FETCH on Core, including text/fulltext/raw output and mixed-type refusal.
@@ -30,6 +30,11 @@ These are bounded implementations, not a finished drop-in replacement. Without Q
 7. **Prove migration and release.** Repeatable oracle goldens with version/image provenance; real Core integration including restart/compaction; restart-safe export/replay and per-series verification. Close all coverage gaps and run the complete quality gate before a release.
 
 ## Validation status
+
+On 2026-12-16, global owner/producer exposure through the exact `warp10.expose.owner.producer=true`
+setting passed focused FIND/FETCH/DELETE and configured-script tests, the full offline all-feature
+workspace test/doctest suite, formatting, and strict all-target/all-feature Clippy. No new live
+endpoint comparison is claimed.
 
 On 2026-12-15, the DELETE/dedup increment passed the full offline all-feature workspace test
 suite (2,601 tests/doctests), formatting, all-target/all-feature checks and strict Clippy, cached

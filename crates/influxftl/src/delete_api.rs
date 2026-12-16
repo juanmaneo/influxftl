@@ -156,7 +156,6 @@ pub(super) fn prepare(
     for (property, supported) in [
         ("warp.timeunits", "us"),
         ("warp10.absent.label.support", "true"),
-        ("warp10.expose.owner.producer", "false"),
     ] {
         if stack
             .config_property(property)

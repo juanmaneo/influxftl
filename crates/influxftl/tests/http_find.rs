@@ -41,12 +41,16 @@ fn codec() -> Result<QuasarCodec, Box<dyn Error>> {
 }
 
 fn configured() -> Result<HostConfig, Box<dyn Error>> {
-    let properties = json!({
-        "warp.aes.token": format!("hex:{}", hex_encode(&[0; 16])),
-        "warp.hash.token": format!("hex:{}", hex_encode(&[1; 16])),
-        "warp.hash.app": format!("hex:{}", hex_encode(&[2; 16])),
-    })
-    .to_string();
+    configured_with_properties(json!({}))
+}
+
+fn configured_with_properties(
+    mut settings: serde_json::Value,
+) -> Result<HostConfig, Box<dyn Error>> {
+    settings["warp.aes.token"] = format!("hex:{}", hex_encode(&[0; 16])).into();
+    settings["warp.hash.token"] = format!("hex:{}", hex_encode(&[1; 16])).into();
+    settings["warp.hash.app"] = format!("hex:{}", hex_encode(&[2; 16])).into();
+    let properties = settings.to_string();
     Ok(HostConfig::from_lookup(&|name| match name {
         CONFIG_VARIABLE => Some(OsString::from(&properties)),
         HTTP_BEARER_TOKEN_VARIABLE => Some(OsString::from("exec-only-fixture")),
@@ -357,6 +361,33 @@ fn expose_applies_to_all_four_encodings_without_mutating_storage() -> TestResult
             .all(|entry| entry.labels.contains_key(".owner")),
         "redaction must not mutate backend metadata"
     );
+    Ok(())
+}
+
+#[test]
+fn global_owner_producer_exposure_requires_exact_true_and_needs_no_token_flag() -> TestResult {
+    let datastore = store()?;
+    let token = codec()?.encode_read(&reader())?;
+    for (value, expected_visible) in [("true", true), ("TRUE", false), ("false", false)] {
+        let host = configured_with_properties(json!({
+            "warp10.expose.owner.producer": value,
+        }))?;
+        let response = exchange(
+            &host,
+            Some(&datastore),
+            "GET",
+            "/api/v0/find?selector=cpu%7B%7D&format=json",
+            &format!("X-Warp10-Token: {token}\r\n"),
+            "",
+        )?;
+        assert_status(&response, "200 OK");
+        let output = body(&response)?;
+        assert_eq!(
+            output.contains(".owner") && output.contains(".producer"),
+            expected_visible,
+            "global exposure value {value:?} must apply without token .expose"
+        );
+    }
     Ok(())
 }
 

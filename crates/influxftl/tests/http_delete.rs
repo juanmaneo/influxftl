@@ -1061,7 +1061,6 @@ fn unsupported_config_and_header_policies_fail_closed() -> TestResult {
     for (property, value) in [
         ("warp.timeunits", "ns"),
         ("warp10.absent.label.support", "false"),
-        ("warp10.expose.owner.producer", "true"),
     ] {
         assert_status(
             &exchange(
@@ -1075,6 +1074,17 @@ fn unsupported_config_and_header_policies_fail_closed() -> TestResult {
             400,
         );
     }
+    let exposed = exchange(
+        &configured(&[("warp10.expose.owner.producer", "true")])?,
+        Some(&store),
+        "GET",
+        "/api/v0/delete?selector=cpu%7B%7D&deleteall&dryrun",
+        &headers,
+        "",
+    )?;
+    assert_status(&exposed, 200);
+    assert!(body(&exposed)?.contains(&format!(".owner={OWNER}")));
+    assert!(body(&exposed)?.contains(&format!(".producer={OWNER}")));
     for extra in [
         "X-Warp10-Accelerator: nocache\r\n",
         "X-Warp10-Datalog: private\r\n",

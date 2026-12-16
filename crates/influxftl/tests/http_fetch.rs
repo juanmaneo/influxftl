@@ -908,6 +908,27 @@ fn expose_is_presence_based_in_text_and_raw_is_native_encoding() -> TestResult {
 }
 
 #[test]
+fn global_owner_producer_exposure_applies_without_token_flag() -> TestResult {
+    let datastore = store()?;
+    let host = configured_properties(serde_json::json!({
+        "warp10.expose.owner.producer": "true",
+    }))?;
+    let token = codec()?.encode_read(&reader())?;
+    let response = exchange(
+        &host,
+        Some(&datastore),
+        "GET",
+        "?selector=cpu%7B%7D&end=9&count=1&format=text",
+        &format!("X-Warp10-Token: {token}\r\n"),
+        b"",
+    )?;
+    status(&response, 200);
+    assert!(body(&response)?.contains(".owner="));
+    assert!(body(&response)?.contains(".producer="));
+    Ok(())
+}
+
+#[test]
 fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
     for extra in [

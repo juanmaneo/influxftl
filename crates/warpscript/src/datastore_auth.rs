@@ -34,6 +34,12 @@ pub trait DatastoreTokenResolver {
     /// # Errors
     /// An invalid, expired, revoked or wrong-kind token.
     fn write_token(&self, token: &str) -> Result<WriteToken>;
+
+    /// Whether the host globally exposes `.owner` and `.producer` labels in authorized results.
+    /// Defaults to redacting them unless the token itself carries `.expose`.
+    fn expose_owner_producer(&self) -> bool {
+        false
+    }
 }
 
 /// A shared Quasar cause. Equality denotes the same rejection, not formatted error text.
@@ -228,8 +234,9 @@ impl ReadPrincipal {
         datastore.fetch_scoped(request, &self.scope)
     }
 
-    /// Hide owner/producer identities on an owned output unless the token carries `.expose`.
-    /// Callers needing the original label-block presence must record it before this operation.
+    /// Hide owner/producer identities on an owned output unless the token carries `.expose` or
+    /// the configured resolver globally exposes them. Callers needing original label-block
+    /// presence must record it before this operation.
     pub fn redact_metadata(&self, metadata: &mut Metadata) {
         hide_identity(metadata, self.expose);
     }
@@ -332,7 +339,9 @@ impl ReadPrincipal {
         operation: ReadOperation,
     ) -> Result<Self> {
         let record = resolver.read_token(token)?;
-        let expose = policies(record.attributes.as_ref(), operation.name())?;
+        let token_exposes = policies(record.attributes.as_ref(), operation.name())?;
+        let global_exposes = resolver.expose_owner_producer();
+        let expose = token_exposes || global_exposes;
         for (unsupported, selected) in [
             ("lookup", record.lookup == Some(true)),
             ("groovy", record.groovy == Some(true)),
@@ -411,7 +420,9 @@ impl WritePrincipal {
         operation: WriteOperation,
     ) -> Result<Self> {
         let record = resolver.write_token(token)?;
-        let expose = policies(record.attributes.as_ref(), operation.name())?;
+        let token_exposes = policies(record.attributes.as_ref(), operation.name())?;
+        let global_exposes = resolver.expose_owner_producer();
+        let expose = token_exposes || global_exposes;
         if record.lookup == Some(true)
             || record
                 .indices

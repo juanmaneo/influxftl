@@ -1650,5 +1650,6 @@ Rust integration tests, not fresh live Warp 10 endpoint proof.
 - DELETE refuses selector-like/empty token labels/application values rather than silently treating
   the reference's token selectors as literals. Its positive token constraints cannot be supplied
   by attributes. Unsupported scopes, metadata-only/activity/accelerator modes, header aliases,
-  plugins and operational policies remain refused. Global identity exposure and non-microsecond
-  time units are not implemented. See the [DELETE contract](DATASTORE.md#http-apiv0delete).
+  plugins and operational policies remain refused. Global identity exposure is supported through the
+  exact `warp10.expose.owner.producer=true` setting; non-microsecond time units are not implemented.
+  See the [DELETE contract](DATASTORE.md#http-apiv0delete).

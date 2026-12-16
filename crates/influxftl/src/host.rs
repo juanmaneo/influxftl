@@ -266,6 +266,10 @@ impl HostConfig {
 struct SharedDatastoreTokenResolver(Arc<QuasarTokenValidator>);
 
 impl warpscript::datastore_auth::DatastoreTokenResolver for SharedDatastoreTokenResolver {
+    fn expose_owner_producer(&self) -> bool {
+        self.0.expose_owner_producer
+    }
+
     fn read_token(&self, token: &str) -> warpscript::Result<warpscript::quasar::ReadToken> {
         self.0
             .codec
@@ -293,6 +297,7 @@ struct ConfiguredTokenResolver {
 struct QuasarTokenValidator {
     codec: QuasarCodec,
     revocations: TokenRevocationList,
+    expose_owner_producer: bool,
 }
 
 impl QuasarTokenValidator {
@@ -344,7 +349,14 @@ impl QuasarTokenValidator {
                 .map_err(HostConfigError::InvalidQuasarTrl)?,
             None => TokenRevocationList::new(&app_key),
         };
-        Ok(Some(Self { codec, revocations }))
+        let expose_owner_producer = properties
+            .get("warp10.expose.owner.producer")
+            .is_some_and(|value| value == "true");
+        Ok(Some(Self {
+            codec,
+            revocations,
+            expose_owner_producer,
+        }))
     }
 }
 

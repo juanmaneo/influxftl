@@ -99,9 +99,11 @@ A read token is **required**, even for an empty page. `token` takes precedence o
 case-insensitive `X-Warp10-Token` header, including an empty `token` value (which is invalid).
 Quasar must be configured: unlike the legacy unconfigured script API, this endpoint never
 ignores datastore tokens. Integrity, kind, expiry, startup TRL revocations, `.nofind`, principal
-restrictions, unsupported policies and `.expose` use the same production authorization as
-script FIND. Authorization precedes selector validation: invalid tokens return `403` even
-when the selector is missing or malformed. With a nonpositive result count, a supplied selector
+restrictions and unsupported policies use the same production authorization as script FIND.
+Owner/producer labels are exposed when token `.expose` is present or the exact global setting
+`warp10.expose.owner.producer=true` is configured; other global-setting values do not enable
+exposure. Authorization precedes selector validation: invalid tokens return `403` even when the
+selector is missing or malformed. With a nonpositive result count, a supplied selector
 is not parsed and no directory/datastore access occurs, even if storage is absent or failing.
 Legacy CAPADD entries, capability grants and the exec bearer cannot substitute.
 Only the standard token header is recognized; configurable Warp 10 header aliases are not ported.
@@ -119,7 +121,8 @@ Only the standard token header is recognized; configurable Warp 10 header aliase
 
 - **Text:** one percent-encoded class/label selector per line; `showattr` appends an attribute
   block (including `{}` when empty). `.owner` and `.producer` are hidden unless `.expose`
-  is present on the token, regardless of its value. An originally nonempty label map retains
+  is present on the token, regardless of its value, or the exact global setting
+  `warp10.expose.owner.producer=true` is configured. An originally nonempty label map retains
   its `{}` block even when all its labels are hidden; `showattr` adds a separate block after it.
   An originally empty label map still omits its label block. `sortmeta` does not sort the result list.
 - **JSON:** an array of metadata objects with `c` (class), `l` (labels), `a` (attributes),
@@ -202,7 +205,8 @@ Scope is enforced by the backend before series pagination or datapoint reads. Po
 constraints match labels only; absence also checks attributes. Token constraints replace
 conflicting caller constraints; caller owner/producer/application selectors cannot forge scope.
 Owned metadata is redacted before serialization: `.owner` / `.producer` are hidden unless
-`.expose` is present, including `.expose=false`. Backend metadata is never mutated.
+`.expose` is present, including `.expose=false`, or the exact global setting
+`warp10.expose.owner.producer=true` is configured. Backend metadata is never mutated.
 
 ### Supported options
 
@@ -565,8 +569,9 @@ policies remain fail-closed.
 ### Output, bounds and backend guarantees
 
 Success is `200` with percent-encoded `class{labels}{attributes}\r\n`, including both brace blocks.
-Owner/producer labels are hidden unless `.expose` is present (even `.expose=false`); attributes are
-not redacted. Results use backend lexical order, not keyed Warp 10 class/labels-ID order.
+Owner/producer labels are hidden unless `.expose` is present (even `.expose=false`) or the exact
+`warp10.expose.owner.producer=true` global setting is configured; attributes are not redacted.
+Results use backend lexical order, not keyed Warp 10 class/labels-ID order.
 All responses include CORS. Invalid/unsupported options give `400`, auth `403`, limits `413`,
 and missing/failing/unsupported storage `500`. Messages do not disclose credentials, selectors,
 configuration values or backend causes. These private error/status conventions deliberately differ
@@ -595,9 +600,10 @@ backend that violates it. Response transmission can fail after deletion has comp
 are refused. Configured plugins, Datalog, accelerator defaults, header aliases, token files,
 tenant-prefix and activity policies are refused, including empty/false settings. `warp.delete.disabled`
 presence denies access even when its value is `false`; a configured `standalone.delete.disable`
-also refuses operation. Only `warp.timeunits=us`, `warp10.absent.label.support=true` and
-`warp10.expose.owner.producer=false` are accepted when these properties are explicitly set.
-No plugin veto, metadata-only delete or operational policy is silently ignored.
+also refuses operation. Only `warp.timeunits=us` and `warp10.absent.label.support=true` are accepted
+when explicitly set. `warp10.expose.owner.producer` is supported: only the exact value `true` enables
+owner/producer output; other values leave identities redacted. No plugin veto, metadata-only delete
+or operational policy is silently ignored.
 
 `crates/influxftl/tests/http_delete.rs` exercises public TCP, Quasar, Memory, refusing backends and
 the production Influx transport's non-contact refusal. `crates/warpscript/tests/delete_principal.rs`

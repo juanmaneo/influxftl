@@ -25,10 +25,21 @@ use warpscript::quasar::{QuasarCodec, QuasarError, ReadToken, WriteToken};
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn config() -> Result<HostConfig, Box<dyn Error>> {
-    configured_with_trl(None)
+    configured_with_trl_and_exposure(None, None)
+}
+
+fn config_with_global_exposure() -> Result<HostConfig, Box<dyn Error>> {
+    configured_with_trl_and_exposure(None, Some("true"))
 }
 
 fn configured_with_trl(directory: Option<&std::path::Path>) -> Result<HostConfig, Box<dyn Error>> {
+    configured_with_trl_and_exposure(directory, None)
+}
+
+fn configured_with_trl_and_exposure(
+    directory: Option<&std::path::Path>,
+    expose_owner_producer: Option<&str>,
+) -> Result<HostConfig, Box<dyn Error>> {
     let mut properties = serde_json::json!({
         "warp.aes.token": format!("hex:{}", hex_encode(&[0; 16])),
         "warp.hash.token": format!("hex:{}", hex_encode(&[1; 16])),
@@ -36,6 +47,9 @@ fn configured_with_trl(directory: Option<&std::path::Path>) -> Result<HostConfig
     });
     if let Some(path) = directory {
         properties["warp.trl.dir"] = serde_json::json!(path);
+    }
+    if let Some(value) = expose_owner_producer {
+        properties["warp10.expose.owner.producer"] = serde_json::json!(value);
     }
     let settings = properties.to_string();
     Ok(HostConfig::from_lookup(&|name| match name {
@@ -214,6 +228,44 @@ fn writes_stamp_identity_and_reads_replace_untrusted_selectors_before_pagination
         !visible.contains(".owner") && !visible.contains(".producer"),
         "owner and producer must be hidden without .expose"
     );
+    Ok(())
+}
+
+#[test]
+fn global_owner_producer_exposure_applies_to_script_find_and_fetch() -> TestResult {
+    let configured = config()?;
+    let globally_exposed = config_with_global_exposure()?;
+    let codec = QuasarCodec::new(&[0; 16], &[1; 16])?;
+    let store = Arc::new(MemoryDatastore::new());
+    let write_text = codec.encode_write(&writer(3, "app"))?;
+    execute_with_config(
+        &format!("NEWGTS 'cpu' RENAME 1 NaN NaN NaN 7 ADDVALUE '{write_text}' UPDATE"),
+        Some(store.clone()),
+        &configured,
+    )?;
+    let read_text = codec.encode_read(&reader())?;
+    let hidden = execute_with_config(
+        &format!("[ '{read_text}' 'cpu' {{}} ] FIND 0 GET LABELS"),
+        Some(store.clone()),
+        &configured,
+    )?
+    .json;
+    assert!(!hidden.contains(".owner") && !hidden.contains(".producer"));
+
+    let find = execute_with_config(
+        &format!("[ '{read_text}' 'cpu' {{}} ] FIND 0 GET LABELS"),
+        Some(store.clone()),
+        &globally_exposed,
+    )?
+    .json;
+    assert!(find.contains(".owner") && find.contains(".producer"));
+    let fetch = execute_with_config(
+        &format!("[ '{read_text}' 'cpu' {{}} 9 9 ] FETCH 0 GET LABELS"),
+        Some(store),
+        &globally_exposed,
+    )?
+    .json;
+    assert!(fetch.contains(".owner") && fetch.contains(".producer"));
     Ok(())
 }
 
