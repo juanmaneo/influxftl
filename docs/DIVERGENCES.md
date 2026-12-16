@@ -1637,6 +1637,10 @@ Rust integration tests, not fresh live Warp 10 endpoint proof.
   storage decoder chunk boundaries are not reproduced. Existing mixed-type/binary/decimal value
   and unsupported-format refusals remain. Bounds charge suppressed inputs, so dedup cannot rescue
   an otherwise over-budget request. Raw keeps the native encoder's signed-zero compression.
+- HTTP FETCH `format=null` mirrors the reference sink: it consumes the selected series and returns an
+  empty `200`. Authorization, selector validation, pagination and the conservative series/point/work
+  limits still apply, so requests the sink could cheaply drain may be refused. Dedup never reaches the
+  synthetic-tail refusal because nothing is rendered.
 - HTTP DELETE requires configured Quasar and only the token header authorizes it; its private
   errors use 403/400/413/500 rather than the reference's mostly 500 auth/parameter errors. Only
   GET/POST/HEAD and the existing OPTIONS preflight are accepted, whereas the source handler

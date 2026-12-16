@@ -139,6 +139,7 @@ enum Format {
     Tsv,
     FullTsv,
     Raw,
+    Null,
 }
 
 struct Options {
@@ -189,6 +190,7 @@ impl Options {
             Some("tsv") => Format::Tsv,
             Some("fulltsv") => Format::FullTsv,
             Some("raw") => Format::Raw,
+            Some("null") => Format::Null,
             Some("json") => return Err(FetchError::Unsupported("json requires keyed labels IDs")),
             Some("wrapper") => {
                 return Err(FetchError::Unsupported(
@@ -421,6 +423,9 @@ fn render(
     output: &mut String,
     display_name: &mut bool,
 ) -> Result<(), FetchError> {
+    if matches!(options.format, Format::Null) {
+        return Ok(());
+    }
     let metadata = metadata_text(&series.metadata, options);
     if matches!(options.format, Format::Raw) {
         if series.size() > 0 {
@@ -774,7 +779,11 @@ fn fetch(
             {
                 // limit <= 1000 and previous_count >= 0, so allowed fits in usize.
                 let allowed = (limit - previous_count).max(0) as usize;
-                if options.dedup && !raw_dedup && allowed == 0 {
+                if options.dedup
+                    && !raw_dedup
+                    && allowed == 0
+                    && !matches!(options.format, Format::Null)
+                {
                     // Non-raw dump tail flushes emit a synthetic null at tick 0 at zero budget.
                     // A scalar GTS cannot represent that decoder artifact losslessly.
                     return Err(FetchError::Unsupported(

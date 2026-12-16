@@ -1005,13 +1005,38 @@ fn fulltsv_repeated_metadata_is_charged_to_expanded_output_limit() -> TestResult
 }
 
 #[test]
+fn null_format_validates_and_reads_but_returns_no_data() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    for extra in ["", "&dedup&count=1", "&showattr&sortmeta"] {
+        let response = fetch(
+            &format!("selector=cpu%7B%7D&start=1&end=9&format=null{extra}"),
+            &token,
+        )?;
+        status(&response, 200);
+        assert_eq!(body(&response)?, "");
+    }
+    // The null sink still enforces selector validation, authorization and fail-closed limits.
+    status(
+        &fetch(
+            "selector=cpu%7B%7D&start=1&end=9&format=null&count=bad",
+            &token,
+        )?,
+        400,
+    );
+    status(
+        &fetch("selector=cpu%7B%7D&start=1&end=9&format=null", "invalid")?,
+        403,
+    );
+    Ok(())
+}
+
+#[test]
 fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
     for extra in [
         "format=json",
         "format=wrapper",
         "format=pack",
-        "format=null",
         "format=unknown",
         "dedup&format=json",
         "dedup&sample=1",
