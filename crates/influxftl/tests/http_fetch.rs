@@ -1030,13 +1030,208 @@ fn null_format_validates_and_reads_but_returns_no_data() -> TestResult {
     Ok(())
 }
 
+struct PackRecord {
+    tick: i64,
+    count: i64,
+    header: String,
+    wrapper_length: usize,
+    points: Vec<(i64, i64)>,
+    has_metadata: bool,
+}
+
+fn pack_records(text: &str) -> Result<Vec<PackRecord>, Box<dyn Error>> {
+    let mut records = Vec::new();
+    for line in text.split_terminator("\r\n") {
+        let (prefix, rest) = line.split_once(' ').ok_or(TestError::MissingEncoder)?;
+        let (header, quoted) = rest.split_once(" '").ok_or(TestError::MissingEncoder)?;
+        let (tick, count) = prefix.split_once("//").ok_or(TestError::MissingEncoder)?;
+        let bytes = opb64_decode(quoted.strip_suffix('\'').ok_or(TestError::MissingEncoder)?)?;
+        let wrapper = warpscript::thrift::deserialize_wrapper(&bytes)?;
+        let decoded = warpscript::encoder::wrapper_to_gts(&wrapper, false)?;
+        let mut points = Vec::new();
+        for index in 0..decoded.size() {
+            let Value::Long(value) = decoded.value_at(index) else {
+                return Err(Box::new(TestError::MissingEncoder));
+            };
+            points.push((decoded.tick_at(index), value));
+        }
+        records.push(PackRecord {
+            tick: tick.parse()?,
+            count: count.parse()?,
+            header: header.to_owned(),
+            wrapper_length: bytes.len(),
+            points,
+            has_metadata: wrapper.metadata.is_some(),
+        });
+    }
+    Ok(records)
+}
+
+#[test]
+fn pack_format_emits_metadata_free_wrappers_with_suffix_and_chunks() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let datastore = store()?;
+    let whole = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=1&end=9&format=pack&sortmeta",
+        &token,
+    )?;
+    status(&whole, 200);
+    let records = pack_records(body(&whole)?)?;
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!((record.tick, record.count), (9, 9));
+    assert_eq!(
+        record.header,
+        format!("{}{{.app=app,tenant=north}}", url_encode("cpu:packed"))
+    );
+    assert!(!record.has_metadata);
+    let expected: Vec<_> = (1..=9).rev().map(|tick| (tick, tick * 10)).collect();
+    assert_eq!(record.points, expected);
+
+    let custom = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=1&end=9&format=pack&suffix=_x%20y&chunksize=4",
+        &token,
+    )?;
+    status(&custom, 200);
+    let records = pack_records(body(&custom)?)?;
+    let shape: Vec<_> = records
+        .iter()
+        .map(|record| (record.tick, record.count))
+        .collect();
+    assert_eq!(shape, [(9, 2), (7, 4), (3, 3)]);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.header.starts_with("cpu_x%20y{"))
+    );
+    let ticks: Vec<_> = records
+        .iter()
+        .flat_map(|record| record.points.iter().map(|point| point.0))
+        .collect();
+    assert_eq!(ticks, (1..=9).rev().collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn pack_chunks_floor_negative_ticks_like_the_reference() -> TestResult {
+    let mut negative = series("cpu", "north", 0);
+    for tick in [-5, -4, -1, 0, 3] {
+        negative.set_value(tick, NO_LOCATION, NO_ELEVATION, &Value::Long(tick), false);
+    }
+    let memory = MemoryDatastore::new();
+    memory.update(&[negative])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let response = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=-10&end=10&format=pack&chunksize=4",
+        &token,
+    )?;
+    status(&response, 200);
+    let shape: Vec<_> = pack_records(body(&response)?)?
+        .iter()
+        .map(|record| (record.tick, record.count))
+        .collect();
+    // Negative ticks use (tick + 1) / size - 1, so -1 and -4 share chunk -1 and 0 stays in chunk 0.
+    assert_eq!(shape, [(3, 2), (-1, 2), (-5, 1)]);
+    Ok(())
+}
+
+#[test]
+fn pack_splits_large_wrappers_and_refuses_unsplittable_or_oversized_values() -> TestResult {
+    let token = codec()?.encode_read(&reader())?;
+    let datastore = store()?;
+    let base = "selector=cpu%7B%7D&start=1&end=9&format=pack";
+    let whole = pack_records(body(&fetch_from(&datastore, base, &token)?)?)?;
+    let size = whole[0].wrapper_length;
+    // 0.75 * maxsize == size - 1 forces a split of the single record.
+    let maxsize = (size * 4).div_ceil(3);
+    let response = fetch_from(&datastore, &format!("{base}&maxsize={maxsize}"), &token)?;
+    status(&response, 200);
+    let records = pack_records(body(&response)?)?;
+    assert!(records.len() > 1, "{size} {maxsize}");
+    let ticks: Vec<_> = records
+        .iter()
+        .flat_map(|record| record.points.iter().map(|point| point.0))
+        .collect();
+    assert_eq!(ticks, (1..=9).rev().collect::<Vec<_>>());
+    assert_eq!(records.iter().map(|record| record.count).sum::<i64>(), 9);
+    for record in &records {
+        assert_eq!(record.tick, record.points[0].0);
+        assert!(record.wrapper_length as f64 <= (0.75 * maxsize as f64).ceil());
+    }
+    // Two-point records cannot split, so a tiny budget is refused instead of truncated.
+    for maxsize in [0, 1, -1] {
+        let refused = fetch_from(&datastore, &format!("{base}&maxsize={maxsize}"), &token)?;
+        status(&refused, 413);
+        assert!(!body(&refused)?.contains("cpu"));
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_dedup_and_count_follow_decoder_order() -> TestResult {
+    let mut flat = series("cpu", "north", 0);
+    for tick in 1..=6 {
+        flat.set_value(tick, NO_LOCATION, NO_ELEVATION, &Value::Long(1), false);
+    }
+    let memory = MemoryDatastore::new();
+    memory.update(&[flat])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let token = codec()?.encode_read(&reader())?;
+    let response = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D&start=1&end=6&format=pack&dedup",
+        &token,
+    )?;
+    status(&response, 200);
+    let records = pack_records(body(&response)?)?;
+    assert_eq!(records[0].points, [(6, 1), (1, 1)]);
+    // The consecutive duplicate selector gets no fresh count budget, and exhausted dedup raw-like
+    // decoders have no synthetic tail to refuse.
+    let overlap = fetch_from(
+        &datastore,
+        "selector=cpu%7B%7D+cpu%7B%7D&start=1&end=6&count=2&format=pack&dedup",
+        &token,
+    )?;
+    status(&overlap, 200);
+    assert_eq!(pack_records(body(&overlap)?)?.len(), 1);
+    // Packing charges repeated metadata per chunk against the expanded-output budget.
+    let mut padded = series("cpu", "north", 1000);
+    padded
+        .metadata
+        .labels
+        .insert("padding".into(), "x".repeat(3000));
+    let memory = MemoryDatastore::new();
+    memory.update(&[padded])?;
+    let datastore: Arc<dyn Datastore> = Arc::new(memory);
+    let query = "selector=cpu%7B%7D&start=1&end=1000&format=pack";
+    status(&fetch_from(&datastore, query, &token)?, 200);
+    status(
+        &fetch_from(&datastore, &format!("{query}&chunksize=1"), &token)?,
+        413,
+    );
+    Ok(())
+}
+
 #[test]
 fn unsupported_and_contradictory_options_are_not_ignored() -> TestResult {
     let token = codec()?.encode_read(&reader())?;
     for extra in [
         "format=json",
         "format=wrapper",
-        "format=pack",
+        "format=pack&unpack",
+        "maxsize=1000",
+        "suffix=x",
+        "chunksize=1",
+        "format=text&chunksize=1",
+        "format=pack&chunksize=0",
+        "format=pack&chunksize=-1",
+        "format=pack&chunksize=bad",
+        "format=pack&maxsize=bad",
+        "format=pack&maxsize=2147483648",
         "format=unknown",
         "dedup&format=json",
         "dedup&sample=1",

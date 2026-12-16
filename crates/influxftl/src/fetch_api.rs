@@ -1,14 +1,19 @@
 // Copyright 2026 The influxftl Authors. Licensed under the Apache License, Version 2.0.
 // Derived from Warp 10 (Copyright 2018-2024 SenX S.A.S., Apache-2.0), ported to Rust and modified.
 
-//! Bounded, unsigned EgressFetchHandler 3.5.0 text, TSV and raw data reads.
+//! Bounded, unsigned EgressFetchHandler 3.5.0 text, TSV, raw, pack and null data reads.
+
+use std::collections::VecDeque;
+use std::ops::Range;
 
 use indexmap::IndexMap;
 use warpscript::datastore::{
     Datastore, FetchRequest, RangeNames, Selector, compute_time_range, thin_range,
 };
 use warpscript::datastore_auth::{AuthorizationError, ReadOperation, ReadPrincipal};
-use warpscript::encoder::GtsEncoder;
+use warpscript::encoder::{
+    DEFAULT_COMP_RATIO_THRESHOLD, EncodedValue, GtsEncoder, encoder_to_wrapper,
+};
 use warpscript::encoding::opb64_encode;
 use warpscript::error::datastore::DatastoreError;
 use warpscript::finite::{NotFinite, ensure_finite};
@@ -20,6 +25,7 @@ use warpscript::gts::{
     GeoTimeSerie, Metadata, NO_ELEVATION, NO_LOCATION, Type, Values, encode_value,
 };
 use warpscript::selector::parse_selector;
+use warpscript::thrift::serialize_wrapper;
 use warpscript::{Stack, Value};
 
 use super::{Rejection, Request, Response, decode_url_component};
@@ -34,6 +40,8 @@ const MAX_TOTAL_CANDIDATES: i64 = 100_000;
 const MAX_GSKIP: i64 = 1000;
 const MAX_SKIP: i64 = 100_000;
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const DEFAULT_PACKED_MAXSIZE: i32 = 65_536;
+const DEFAULT_PACKED_SUFFIX: &str = ":packed";
 
 #[derive(Debug, thiserror::Error)]
 enum FetchError {
@@ -132,6 +140,13 @@ fn number(
     })
 }
 
+/// `maxsize`, `suffix` and `chunksize` of `format=pack`.
+struct Pack {
+    max_size: i32,
+    suffix: String,
+    chunk_size: i64,
+}
+
 #[derive(Clone, Copy)]
 enum Format {
     Text,
@@ -139,6 +154,7 @@ enum Format {
     Tsv,
     FullTsv,
     Raw,
+    Pack,
     Null,
 }
 
@@ -146,6 +162,7 @@ struct Options {
     selectors: Vec<Selector>,
     request: FetchRequest,
     format: Format,
+    pack: Pack,
     dedup: bool,
     show_attributes: bool,
     sort_metadata: bool,
@@ -160,6 +177,11 @@ impl Options {
                 "token" | "selector" | "start" | "stop" | "now" | "end" | "timespan" | "count"
                 | "gskip" | "gcount" | "skip" | "step" | "timestep" | "format" | "showattr"
                 | "sortmeta" | "dedup" => (),
+                "maxsize" | "suffix" | "chunksize" => {
+                    if values.get("format").map(String::as_str) != Some("pack") {
+                        return Err(FetchError::Unsupported("pack options without format=pack"));
+                    }
+                }
                 "sample" => return Err(FetchError::Unsupported("sample")),
                 "boundary.pre" | "boundary.post" => {
                     return Err(FetchError::Unsupported("boundary points"));
@@ -190,6 +212,7 @@ impl Options {
             Some("tsv") => Format::Tsv,
             Some("fulltsv") => Format::FullTsv,
             Some("raw") => Format::Raw,
+            Some("pack") => Format::Pack,
             Some("null") => Format::Null,
             Some("json") => return Err(FetchError::Unsupported("json requires keyed labels IDs")),
             Some("wrapper") => {
@@ -198,6 +221,26 @@ impl Options {
                 ));
             }
             Some(_) => return Err(FetchError::Unsupported("format")),
+        };
+        let max_size = values
+            .get("maxsize")
+            .map_or(Ok(DEFAULT_PACKED_MAXSIZE), |text| {
+                text.parse::<i32>().map_err(|source| FetchError::Number {
+                    name: "maxsize",
+                    source,
+                })
+            })?;
+        let chunk_size = number(values, "chunksize", i64::MAX)?;
+        if chunk_size <= 0 {
+            return Err(FetchError::Parameter("chunksize"));
+        }
+        let pack = Pack {
+            max_size,
+            suffix: values
+                .get("suffix")
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_PACKED_SUFFIX.to_owned()),
+            chunk_size,
         };
         let mut end = None;
         for name in ["end", "stop", "now"] {
@@ -314,6 +357,7 @@ impl Options {
                 series_count,
             },
             format,
+            pack,
             dedup: values.contains_key("dedup"),
             show_attributes: values.contains_key("showattr"),
             sort_metadata: values.contains_key("sortmeta"),
@@ -417,6 +461,113 @@ fn append_tsv_point(output: &mut String, series: &GeoTimeSerie, index: usize) {
     output.push('\n');
 }
 
+/// Chunk boundaries of `packedDump`: consecutive points sharing `ts / chunksize` (floored).
+fn pack_chunks(series: &GeoTimeSerie, chunk_size: i64) -> VecDeque<Range<usize>> {
+    let mut chunks = VecDeque::new();
+    if chunk_size == i64::MAX {
+        chunks.push_back(0..series.size());
+        return chunks;
+    }
+    let mut start = 0;
+    let mut last = None;
+    for index in 0..series.size() {
+        let tick = series.tick_at(index);
+        let chunk = if tick >= 0 {
+            tick / chunk_size
+        } else {
+            (tick + 1) / chunk_size - 1
+        };
+        if last.is_some_and(|previous| previous != chunk) {
+            chunks.push_back(start..index);
+            start = index;
+        }
+        last = Some(chunk);
+    }
+    chunks.push_back(start..series.size());
+    chunks
+}
+
+fn pack_encoder(series: &GeoTimeSerie, range: &Range<usize>) -> GtsEncoder {
+    let mut encoder = GtsEncoder::new(0);
+    for index in range.clone() {
+        encoder.add_value(
+            series.tick_at(index),
+            series.location_at(index),
+            series.elevation_at(index),
+            &EncodedValue::of_series(series, index),
+        );
+    }
+    encoder
+}
+
+/// `packedDump`: one `tick//count class{labels} 'OPB64 wrapper'` record per chunk, with chunks
+/// whose wrapper reaches 75% of `maxsize` recursively split at the first point after half of
+/// their encoded bytes. The reference loops forever when the split cannot make progress and
+/// streams partial data after an oversized value; both are refusals here.
+fn render_pack(
+    series: &GeoTimeSerie,
+    options: &Options,
+    output: &mut String,
+) -> Result<(), FetchError> {
+    let mut header = url_encode(&format!(
+        "{}{}",
+        series.metadata.name.as_deref().unwrap_or(""),
+        options.pack.suffix
+    ));
+    labels(&mut header, &series.metadata.labels, options.sort_metadata);
+    let threshold = 0.75 * f64::from(options.pack.max_size);
+    let mut pending = pack_chunks(series, options.pack.chunk_size);
+    while let Some(range) = pending.pop_front() {
+        if range.is_empty() {
+            continue;
+        }
+        let encoder = pack_encoder(series, &range);
+        let wrapper = encoder_to_wrapper(&encoder, true, DEFAULT_COMP_RATIO_THRESHOLD, true);
+        let serialized = serialize_wrapper(&wrapper);
+        let length = serialized.len() as f64;
+        if length >= threshold.floor() && encoder.count() > 2 {
+            let limit = encoder.size() / 2;
+            let mut splits = Vec::new();
+            let mut start = range.start;
+            let mut current = GtsEncoder::new(0);
+            for index in range.clone() {
+                current.add_value(
+                    series.tick_at(index),
+                    series.location_at(index),
+                    series.elevation_at(index),
+                    &EncodedValue::of_series(series, index),
+                );
+                if current.size() > limit {
+                    splits.push(start..index + 1);
+                    start = index + 1;
+                    current = GtsEncoder::new(0);
+                }
+            }
+            splits.push(start..range.end);
+            if splits.contains(&range) {
+                return Err(FetchError::Limit("pack split cannot reduce a chunk"));
+            }
+            for split in splits.into_iter().rev() {
+                pending.push_front(split);
+            }
+            continue;
+        }
+        if length > threshold.ceil() {
+            return Err(FetchError::Limit("packed value exceeds maxsize"));
+        }
+        output.push_str(&format!(
+            "{}//{} {header} '{}'\r\n",
+            series.tick_at(range.start),
+            encoder.count(),
+            opb64_encode(&serialized)
+        ));
+        if output.len() > MAX_OUTPUT {
+            return Err(FetchError::Limit("response > 8 MiB"));
+        }
+    }
+    Ok(())
+}
+
 fn render(
     series: &GeoTimeSerie,
     options: &Options,
@@ -425,6 +576,9 @@ fn render(
 ) -> Result<(), FetchError> {
     if matches!(options.format, Format::Null) {
         return Ok(());
+    }
+    if matches!(options.format, Format::Pack) {
+        return render_pack(series, options, output);
     }
     let metadata = metadata_text(&series.metadata, options);
     if matches!(options.format, Format::Raw) {
@@ -721,7 +875,12 @@ fn fetch(
             remaining -= 1;
             check_size(
                 &series,
-                matches!(options.format, Format::FullText | Format::FullTsv),
+                match options.format {
+                    Format::FullText | Format::FullTsv => true,
+                    // Every chunk repeats the class and labels.
+                    Format::Pack => options.pack.chunk_size != i64::MAX,
+                    _ => false,
+                },
             )?;
             if series.size() > 0 {
                 let mut probe_page = page.clone();
@@ -765,8 +924,8 @@ fn fetch(
             if display_changed {
                 display_name = true;
             }
-            let raw_dedup = options.dedup && matches!(options.format, Format::Raw);
-            if raw_dedup {
+            let dedup_first = options.dedup && matches!(options.format, Format::Raw | Format::Pack);
+            if dedup_first {
                 // rawDump deduplicates each decoder before enforcing its carried count.
                 // Charge the whole input to the work cap, not just the retained points.
                 total_points += series.size();
@@ -780,7 +939,7 @@ fn fetch(
                 // limit <= 1000 and previous_count >= 0, so allowed fits in usize.
                 let allowed = (limit - previous_count).max(0) as usize;
                 if options.dedup
-                    && !raw_dedup
+                    && !dedup_first
                     && allowed == 0
                     && !matches!(options.format, Format::Null)
                 {
@@ -793,20 +952,21 @@ fn fetch(
                 if series.size() > allowed {
                     // rawDump has already called next() before its shrinking loop calls
                     // next() again, so a shortened raw decoder starts at its second point.
-                    let start = usize::from(raw_dedup);
+                    // packedDump shrinks identically, whatever dedup does, for a decoder of known count.
+                    let start = usize::from(dedup_first || matches!(options.format, Format::Pack));
                     series = selected_points(&series, start..start + allowed);
                 }
             }
             // The page and selection caps above bound this length to at most 1000.
             previous_count += series.size() as i64;
-            if !raw_dedup {
+            if !dedup_first {
                 total_points += series.size();
             }
             if total_points > MAX_TOTAL_POINTS {
                 return Err(FetchError::Limit("total points > 10000"));
             }
             previous = Some(series.metadata.clone());
-            if options.dedup && !raw_dedup {
+            if options.dedup && !dedup_first {
                 // text/fulltext count decoded input points, including suppressed duplicates.
                 series = deduplicate(&series);
             }

@@ -8,8 +8,8 @@ Compatibility baseline: Warp 10 **3.5.0**. The reference checkout also contains 
 
 - WarpScript runtime with 2193 registered names; behavioral gaps remain.
 - HTTP execution, metadata lookup (`/api/v0/find`), text ingress (`/api/v0/update`), bounded reads (`/api/v0/fetch`), metadata replacement (`/api/v0/meta`), bounded deletion (`/api/v0/delete`), check/health, and OPTIONS. FIND has four output formats. UPDATE supports scalar text, continuations, gzip, numeric timeshift and opt-in attributes, with explicit resource bounds.
-- Bounded HTTP FETCH supports scoped Quasar reads, inclusive time ranges, counts/pagination, skip/timestep/step thinning, and text/fulltext/tsv/fulltsv/raw/null output. Selector, series, point, candidate and response-byte limits fail closed. JSON/wrapper, mixed stored types within the requested range, and other unsupported options are explicitly refused; this is not full FETCH compatibility.
-- HTTP FETCH additionally supports presence-based `dedup` for text/fulltext/tsv/fulltsv/raw, including per-format count order, adjacent tuple equality, final-point preservation and bounded work. Exhausted consecutive text decoders requiring a synthetic null record are explicitly refused. Physical decoder chunking remains outside the GTS API; live endpoint proof is still required.
+- Bounded HTTP FETCH supports scoped Quasar reads, inclusive time ranges, counts/pagination, skip/timestep/step thinning, and text/fulltext/tsv/fulltsv/raw/pack/null output. Selector, series, point, candidate and response-byte limits fail closed. JSON/wrapper, mixed stored types within the requested range, and other unsupported options are explicitly refused; this is not full FETCH compatibility.
+- HTTP FETCH additionally supports presence-based `dedup` for text/fulltext/tsv/fulltsv/raw/pack, including per-format count order, adjacent tuple equality, final-point preservation and bounded work. Exhausted consecutive text decoders requiring a synthetic null record are explicitly refused. Physical decoder chunking remains outside the GTS API; live endpoint proof is still required.
 - HTTP DELETE supports header-only Quasar write authentication, inclusive numeric/ISO ranges, presence-based dry-run/deleteall, redacted metadata output and 100-series/8 MiB conservative budgets. Memory validates the same scoped selection before mutation under one lock; third-party backends must implement the new default-refusing bounded contract. Influx destructive deletion stays refused. GET/POST/HEAD can mutate; HEAD is not a dry-run.
 - HTTP META supports literal metadata, replacement/clear order, stamped write identities and gzip with explicit body/record/buffer bounds. Full replacements preserve empty strings; delta HTTP is refused and backend writes are not transactional.
 - Quasar read/write token codec, expiry, application/token revocation snapshots and configured capability grants. Configured datastore functions enforce read/write principals, stamped write identities and scoped reads. The exact `warp10.expose.owner.producer=true` setting and token `.expose` both expose owner/producer labels in authorized results. Unsupported policies fail closed.
@@ -31,12 +31,12 @@ These are bounded implementations, not a finished drop-in replacement. Without Q
 
 ## Validation status
 
-On 2026-12-16, HTTP FETCH `format=null` passed empty-sink, dedup, validation and authorization
-tests; the full offline all-feature workspace test/doctest suite, formatting, and strict
+On 2026-12-16, HTTP FETCH `format=pack` passed wrapper-decoding, chunking, splitting, refusal and
+budget tests; the full offline all-feature workspace test/doctest suite, formatting, and strict
 all-target/all-feature Clippy passed. No new live endpoint comparison is claimed.
 
-The earlier HTTP FETCH TSV/fullTSV increment passed exact-format, deduplication and expanded-byte
-budget tests under the same gate.
+The earlier HTTP FETCH `null` and TSV/fullTSV increments passed their focused tests under the same
+gate.
 
 The previous 2026-12-16 global owner/producer exposure increment passed focused FIND/FETCH/DELETE
 and configured-script tests, the full offline all-feature workspace test/doctest suite, formatting,

@@ -221,7 +221,8 @@ Owned metadata is redacted before serialization: `.owner` / `.producer` are hidd
 | `skip` | Most recent points to skip **before** thinning/count, per series. Negative acts as zero. |
 | `step` | At least 1; one in every `step` **timestep-eligible** points after skip, starting with the first eligible point. Ineligible points do not consume the step counter. |
 | `timestep` | Positive microseconds or unambiguous ISO 8601 duration; minimum distance from the previous timestep-eligible point, before step. Every eligible point advances the anchor, even if step then discards it. A range whose width overflows signed i64 is refused with `400` when timestep exceeds 1 (the shared thinning implementation subtracts ticks in i64). Supply a representable explicit start for end/count requests with timestep. |
-| `format` | Absent / `text`, `fulltext`, `tsv`, `fulltsv`, `raw`, or `null`. `null` runs the same authorization, selection and limit checks and returns an empty `200` body. Unknown formats fail rather than falling back to text. |
+| `format` | Absent / `text`, `fulltext`, `tsv`, `fulltsv`, `raw`, `pack`, or `null`. `null` runs the same authorization, selection and limit checks and returns an empty `200` body. Unknown formats fail rather than falling back to text. |
+| `maxsize`, `suffix`, `chunksize` | Only with `format=pack`, otherwise refused. `maxsize` is a 32-bit integer (default 65536), `suffix` is appended to each class (default `:packed`) and `chunksize` (positive, default none) groups consecutive ticks by `floor(tick / chunksize)`. Each record is `firsttick//count class{labels} 'OPB64 GTSWrapper'`, CRLF-terminated, with the wrapper carrying no metadata or attributes. A wrapper of at least `floor(0.75 * maxsize)` bytes holding more than two points is split recursively at the first point past half of its encoded bytes. A wrapper above `ceil(0.75 * maxsize)` or a split that cannot shrink a chunk is refused with `413` and no data. `unpack` stays refused. |
 | `showattr`, `sortmeta` | Presence-based, even `=false`. `showattr` includes an attribute block in text/fulltext, including `{}` if empty; TSV formats always include attributes. `sortmeta` orders label/attribute keys by UTF-16, not the result list. Raw never includes attributes. |
 | `dedup` | Presence-based, including `dedup=false`. After backend skip/thinning/count, compares adjacent location/elevation/value tuples, ignoring ticks. Retains the first point, changes, and the final point, not every run's endpoint. Finite signed zeros compare distinctly. Never refills removed points or bypasses input/work limits. |
 
@@ -232,7 +233,7 @@ starts a new compact-text naming context. Ordering is the datastore's determinis
 order, **not** Warp 10's keyed directory ID ordering.
 
 Deduplication resets for each returned decoder/series page. Text/fulltext/tsv/fulltsv charge the
-consecutive metadata count budget for consumed points, including suppressed duplicates. Raw first deduplicates,
+consecutive metadata count budget for consumed points, including suppressed duplicates. Raw and pack first deduplicate,
 then enforces that carried budget; when it shrinks an overlapping page it reproduces the reference's
 already-read-first-point skip. A nonempty repeated decoder with an exhausted non-raw count is
 refused (`400`): the reference flushes a synthetic tick-zero/null record in this case, which the scalar

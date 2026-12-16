@@ -1637,6 +1637,17 @@ Rust integration tests, not fresh live Warp 10 endpoint proof.
   storage decoder chunk boundaries are not reproduced. Existing mixed-type/binary/decimal value
   and unsupported-format refusals remain. Bounds charge suppressed inputs, so dedup cannot rescue
   an otherwise over-budget request. Raw keeps the native encoder's signed-zero compression.
+- HTTP FETCH `format=pack` reproduces `packedDump` record layout, class suffix, chunking (including
+  floored negative ticks), 75% `maxsize` splitting and OPB64 wrapper encoding, with dedup and the
+  consecutive-metadata count applied before shrinking as in raw. Deliberate differences: (1) an
+  oversized value or a split that makes no progress is a `413` with no data, whereas the reference
+  streams a partial `200` and can loop forever when the last point holds half of the encoded bytes;
+  (2) the model decoder has a known count, as with the in-memory/Influx scalar series, so a
+  shrinking page skips its first point like the reference. Real Warp 10 store decoders created
+  without a count (`getCount() == 0`) always take the reference's shrink path in `packedDump`, which
+  therefore drops their first point; this is not reproduced. Base timestamps/stream bytes of a real
+  store's encoder are not reproduced either: records are re-encoded from base zero. `unpack`
+  remains refused. Not live-compared.
 - HTTP FETCH `format=null` mirrors the reference sink: it consumes the selected series and returns an
   empty `200`. Authorization, selector validation, pagination and the conservative series/point/work
   limits still apply, so requests the sink could cheaply drain may be refused. Dedup never reaches the
